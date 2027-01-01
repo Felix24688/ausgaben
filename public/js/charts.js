@@ -16,6 +16,10 @@ export function computeTripStats(trip, expenses) {
   const byCountry = new Map();
   const byDay = new Map();
   const byPayment = new Map();
+  const byMonth = new Map();
+  const byCurrency = new Map();
+  const byMember = new Map();
+  const preTripByCat = new Map();
   const titleCounts = new Map();
   const countryDays = new Map();
 
@@ -39,8 +43,14 @@ export function computeTripStats(trip, expenses) {
     const cEntry = byCategory.get(catId);
     cEntry.totalEur += eur;
     cEntry.count += 1;
-    if (isPre) cEntry.preTripEur += eur;
-    else cEntry.onTripEur += eur;
+    if (isPre) {
+      cEntry.preTripEur += eur;
+      if (!preTripByCat.has(catId)) preTripByCat.set(catId, { ...cat, totalEur: 0, count: 0 });
+      preTripByCat.get(catId).totalEur += eur;
+      preTripByCat.get(catId).count += 1;
+    } else {
+      cEntry.onTripEur += eur;
+    }
 
     // Land
     const cCode = (e.countryCode || 'XX').toUpperCase();
@@ -65,6 +75,29 @@ export function computeTripStats(trip, expenses) {
     // Zahlungsmittel
     const pm = (e.paymentMethod || '').trim() || 'Nicht angegeben';
     byPayment.set(pm, (byPayment.get(pm) || 0) + eur);
+
+    // Monat (YYYY-MM)
+    const monthKey = (e.date || today).slice(0, 7);
+    if (!byMonth.has(monthKey)) byMonth.set(monthKey, { month: monthKey, totalEur: 0, onTripEur: 0, preTripEur: 0, count: 0 });
+    const mEntry = byMonth.get(monthKey);
+    mEntry.totalEur += eur;
+    mEntry.count += 1;
+    if (isPre) mEntry.preTripEur += eur;
+    else mEntry.onTripEur += eur;
+
+    // Währung
+    const cur = (e.currency || 'EUR').toUpperCase();
+    if (!byCurrency.has(cur)) byCurrency.set(cur, { code: cur, totalOrig: 0, totalEur: 0, count: 0 });
+    const curEntry = byCurrency.get(cur);
+    curEntry.totalOrig += Number(e.amount) || 0;
+    curEntry.totalEur += eur;
+    curEntry.count += 1;
+
+    // Person / Erfasst von
+    const mName = (e.createdByName || '').trim() || 'Unbekannt';
+    if (!byMember.has(mName)) byMember.set(mName, { name: mName, totalEur: 0, count: 0 });
+    byMember.get(mName).totalEur += eur;
+    byMember.get(mName).count += 1;
 
     // Häufigste Titel (z.B. Mixue)
     const tKey = (e.title || '').trim();
@@ -111,9 +144,11 @@ export function computeTripStats(trip, expenses) {
   const remainingDailyAllowanceEur = remainingDays && remainingDays > 0
     ? (budgetEur - totalEur) / remainingDays
     : 0;
+  const projectedTotalEur = preTripEur + (avgDailyOnTripEur * totalTripDays);
 
   // Sortierte Arrays
   const categories = [...byCategory.values()].sort((a, b) => b.totalEur - a.totalEur);
+  const preTripCategories = [...preTripByCat.values()].sort((a, b) => b.totalEur - a.totalEur);
   const countries = [...byCountry.values()]
     .map(c => {
       const dCount = countryDays.get(c.code)?.size || 0;
@@ -123,6 +158,10 @@ export function computeTripStats(trip, expenses) {
   const payments = [...byPayment.entries()]
     .map(([name, total]) => ({ name, totalEur: total }))
     .sort((a, b) => b.totalEur - a.totalEur);
+  const months = [...byMonth.values()].sort((a, b) => a.month.localeCompare(b.month));
+  const currencies = [...byCurrency.values()].sort((a, b) => b.totalEur - a.totalEur);
+  const members = [...byMember.values()].sort((a, b) => b.totalEur - a.totalEur);
+  const frequentItems = [...titleCounts.values()].sort((a, b) => b.count - a.count || b.totalEur - a.totalEur).slice(0, 8);
 
   const dailySeries = [...byDay.entries()]
     .map(([date, amount]) => ({ date, amount }))
@@ -131,7 +170,7 @@ export function computeTripStats(trip, expenses) {
   const topDay = dailySeries.length
     ? dailySeries.reduce((max, cur) => (cur.amount > max.amount ? cur : max), dailySeries[0])
     : null;
-  const mostFrequentTitle = [...titleCounts.values()].sort((a, b) => b.count - a.count || b.totalEur - a.totalEur)[0] || null;
+  const mostFrequentTitle = frequentItems[0] || null;
 
   return {
     totalEur,
@@ -145,13 +184,19 @@ export function computeTripStats(trip, expenses) {
     avgDailyOnTripEur,
     avgDailyTotalEur,
     remainingDailyAllowanceEur,
+    projectedTotalEur,
     totalTripDays,
     elapsedDays,
     remainingDays,
     expenseCount: expenses.length,
     categories,
+    preTripCategories,
     countries,
     payments,
+    months,
+    currencies,
+    members,
+    frequentItems,
     dailySeries,
     topDay,
     mostFrequentTitle
@@ -330,6 +375,42 @@ export function renderWeekdaySvg(expenses, { height = 140 } = {}) {
       <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="5" fill="${isMax ? '#c084fc' : '#38bdf8'}" opacity="${isMax ? '1' : '0.78'}" />
       <text x="${x + barW / 2}" y="${height - 7}" text-anchor="middle" fill="#bcc6d6" font-size="11" font-weight="${isMax ? '700' : '400'}">${labels[i]}</text>
       ${val > 0 ? `<text x="${x + barW / 2}" y="${Math.max(10, y - 4)}" text-anchor="middle" fill="#8d99ad" font-size="9">${Math.round(val)}€</text>` : ''}
+    </g>`;
+  }).join('');
+
+  return `<svg viewBox="0 0 ${width} ${height}" class="trend-svg" preserveAspectRatio="xMidYMid meet">${bars}</svg>`;
+}
+
+export function renderMonthlyTrendSvg(months, { height = 160 } = {}) {
+  if (!months || !months.length) {
+    return `<div class="chart-empty">Noch keine monatlichen Daten vorhanden.</div>`;
+  }
+  const monthNames = ['Jan', 'Feb', 'Mär', 'Apr', 'Mai', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dez'];
+  const slice = months.slice(-12);
+  const width = Math.max(320, slice.length * 46);
+  const padT = 22;
+  const padB = 28;
+  const padX = 16;
+  const chartH = height - padT - padB;
+  const maxVal = Math.max(...slice.map(m => m.totalEur), 10) * 1.15;
+  const step = (width - padX * 2) / slice.length;
+  const barW = Math.min(34, step - 10);
+
+  const bars = slice.map((m, i) => {
+    const [yr, mo] = m.month.split('-').map(Number);
+    const label = `${monthNames[(mo || 1) - 1]} ${String(yr || '').slice(-2)}`;
+    const x = padX + i * step + (step - barW) / 2;
+    const totalH = Math.max(2, (m.totalEur / maxVal) * chartH);
+    const onH = m.totalEur > 0 ? (m.onTripEur / m.totalEur) * totalH : 0;
+    const preH = totalH - onH;
+    const yOn = padT + chartH - onH;
+    const yPre = yOn - preH;
+    return `<g>
+      <title>${label}: ${escapeHtml(formatMoney(m.totalEur, 'EUR'))} (Vor Ort ${escapeHtml(formatMoney(m.onTripEur, 'EUR', 0))} · Vorab ${escapeHtml(formatMoney(m.preTripEur, 'EUR', 0))})</title>
+      ${onH > 0 ? `<rect x="${x}" y="${yOn}" width="${barW}" height="${onH}" rx="4" fill="#38bdf8" />` : ''}
+      ${preH > 0 ? `<rect x="${x}" y="${yPre}" width="${barW}" height="${preH}" rx="4" fill="#c084fc" opacity="0.9" />` : ''}
+      <text x="${x + barW / 2}" y="${Math.max(12, yPre - 5)}" text-anchor="middle" fill="#bcc6d6" font-size="9">${Math.round(m.totalEur)}€</text>
+      <text x="${x + barW / 2}" y="${height - 8}" text-anchor="middle" fill="#8d99ad" font-size="10">${escapeHtml(label)}</text>
     </g>`;
   }).join('');
 

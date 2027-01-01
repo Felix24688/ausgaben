@@ -52,6 +52,7 @@ import {
   renderBurnDownSvg,
   renderDailyTrendSvg,
   renderDonutSvg,
+  renderMonthlyTrendSvg,
   renderWeekdaySvg
 } from './charts.js';
 import { buildTripCsv, downloadCsv, mapCsvRowsToExpenses, parseCsvText } from './csv.js';
@@ -80,6 +81,23 @@ const HERO_WIDGET_DEFS = [
   { id: 'avgDaily', label: 'Kachel: Ø / Tag (vor Ort)' },
   { id: 'preTrip', label: 'Kachel: Vorab / Forecast' },
   { id: 'remainingDays', label: 'Kachel: Rest/Tag oder Tagesziel' }
+];
+
+const STATS_WIDGET_DEFS = [
+  { id: 'highlights', label: 'Highlights (Teuerster Tag, Top-Eintrag)' },
+  { id: 'budgetGauge', label: 'Budget-Status & Hochrechnung' },
+  { id: 'categories', label: 'Ausgaben nach Kategorie (Donut + Liste)' },
+  { id: 'burnDown', label: 'Budget-Verlauf (Burn-Down-Kurve)' },
+  { id: 'dailyTrend', label: 'Tagesverlauf (vor Ort)' },
+  { id: 'monthlyTrend', label: 'Monatsverlauf (Vor Ort & Vorab)' },
+  { id: 'weekday', label: 'Wochentags-Analyse (Mo–So)' },
+  { id: 'countries', label: 'Statistik pro Land' },
+  { id: 'currencies', label: 'Währungen & Beträge' },
+  { id: 'topExpenses', label: 'Top 5 Einzelausgaben' },
+  { id: 'frequentItems', label: 'Häufigste Einträge (z. B. Mixue)' },
+  { id: 'preTripBreakdown', label: 'Vorab / Forecast-Aufschlüsselung' },
+  { id: 'payments', label: 'Zahlungsmittel' },
+  { id: 'members', label: 'Einträge nach Person' }
 ];
 
 let toastTimer = null;
@@ -568,6 +586,41 @@ function filterExpensesByTimeframe(expenses, tf) {
   return expenses;
 }
 
+function openStatsCustomizeModal() {
+  const current = new Set(state.prefs.statsWidgets || []);
+  const rows = STATS_WIDGET_DEFS.map(w => `
+    <label class="toggle-row" style="cursor:pointer;">
+      <span style="font-size:14px;">${escapeHtml(w.label)}</span>
+      <input type="checkbox" data-stats-w="${escapeHtml(w.id)}" ${current.has(w.id) ? 'checked' : ''} />
+    </label>
+  `).join('');
+
+  openModal(`
+    ${modalHeaderHtml('Statistiken anpassen')}
+    <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">Wähle aus, welche Statistiken angezeigt werden. Diese Auswahl gilt auch für den <strong>Export als PDF</strong> – der <strong>Export als CSV</strong> enthält immer alle verfügbaren Daten.</p>
+    <div style="display:flex;gap:8px;margin-bottom:10px;">
+      <button type="button" id="statsSelectAllBtn" class="btn btn-secondary btn-sm" style="flex:1;">Alle an</button>
+      <button type="button" id="statsSelectNoneBtn" class="btn btn-secondary btn-sm" style="flex:1;">Alle aus</button>
+    </div>
+    <div id="statsWidgetsForm">${rows}</div>
+    <button type="button" id="saveStatsWidgetsBtn" class="btn btn-primary btn-block" style="margin-top:8px;">Auswahl speichern</button>
+  `);
+
+  modalSheet.querySelector('#statsSelectAllBtn').addEventListener('click', () => {
+    modalSheet.querySelectorAll('[data-stats-w]').forEach(el => { el.checked = true; });
+  });
+  modalSheet.querySelector('#statsSelectNoneBtn').addEventListener('click', () => {
+    modalSheet.querySelectorAll('[data-stats-w]').forEach(el => { el.checked = false; });
+  });
+  modalSheet.querySelector('#saveStatsWidgetsBtn').addEventListener('click', () => {
+    const selected = [...modalSheet.querySelectorAll('[data-stats-w]:checked')].map(el => el.dataset.statsW);
+    updatePrefs({ statsWidgets: selected });
+    closeModal();
+    showToast('Statistik-Ansicht gespeichert');
+    renderStats();
+  });
+}
+
 function renderStats() {
   const el = document.getElementById('view-stats');
   const trip = getActiveTrip();
@@ -577,6 +630,8 @@ function renderStats() {
     return;
   }
 
+  const enabledList = state.prefs.statsWidgets || [];
+  const w = new Set(enabledList);
   const scopedExpenses = filterExpensesByTimeframe(state.expenses, ui.statsTimeframe);
   const catMap = new Map((trip.categories || []).map(c => [c.id, c]));
   const stats = computeTripStats(trip, scopedExpenses);
@@ -584,11 +639,15 @@ function renderStats() {
   const donutSvg = renderDonutSvg(stats.categories, stats.totalEur);
   const trendSvg = renderDailyTrendSvg(stats.dailySeries, stats.dailyBudgetTargetEur);
   const burnDownSvg = renderBurnDownSvg(stats.dailySeries, stats.availableForDailyBudgetEur, stats.totalTripDays);
+  const monthlySvg = renderMonthlyTrendSvg(stats.months);
   const weekdaySvg = renderWeekdaySvg(scopedExpenses);
 
   const maxCountry = stats.countries[0]?.totalEur || 1;
   const maxCat = stats.categories[0]?.totalEur || 1;
   const maxPay = stats.payments[0]?.totalEur || 1;
+  const maxCur = stats.currencies[0]?.totalEur || 1;
+  const maxPreCat = stats.preTripCategories[0]?.totalEur || 1;
+  const maxMember = stats.members[0]?.totalEur || 1;
 
   // Drill-down: Kategorie
   let catDrillHtml = '';
@@ -627,7 +686,6 @@ function renderStats() {
     </div>`;
   }
 
-  // Top 5 Einzelausgaben
   const top5 = [...scopedExpenses].sort((a, b) => (Number(b.amountEur) || 0) - (Number(a.amountEur) || 0)).slice(0, 5);
 
   const catRows = stats.categories.map(c => {
@@ -667,16 +725,50 @@ function renderStats() {
     </div>
   `).join('') || '<div class="chart-empty">Keine Daten.</div>';
 
-  el.innerHTML = `
-    <div class="chip-row">
-      <button type="button" class="chip ${ui.statsTimeframe === 'all' ? 'active' : ''}" data-stf="all">Gesamt</button>
-      <button type="button" class="chip ${ui.statsTimeframe === 'month' ? 'active' : ''}" data-stf="month">Dieser Monat</button>
-      <button type="button" class="chip ${ui.statsTimeframe === 'week7' ? 'active' : ''}" data-stf="week7">Letzte 7 Tage</button>
-      <button type="button" class="chip ${ui.statsTimeframe === 'ontrip' ? 'active' : ''}" data-stf="ontrip">Vor Ort</button>
-      <button type="button" class="chip forecast ${ui.statsTimeframe === 'pretrip' ? 'active' : ''}" data-stf="pretrip">Vorab</button>
-    </div>
+  const curRows = stats.currencies.map(c => {
+    const info = getCurrencyInfo(c.code);
+    return `<div class="stat-row">
+      <div class="stat-row-top">
+        <div class="stat-row-name"><span>${info.flag} ${escapeHtml(c.code)} <small style="color:var(--text-muted)">(${c.count}×)</small></span></div>
+        <div class="stat-row-val">${escapeHtml(formatMoney(c.totalEur, 'EUR', 0))}${c.code !== 'EUR' ? ` <small>· ${escapeHtml(formatMoney(c.totalOrig, c.code, 0))}</small>` : ''}</div>
+      </div>
+      <div class="bar-track"><div class="bar-fill" style="width:${(c.totalEur / maxCur) * 100}%;background:#38bdf8"></div></div>
+    </div>`;
+  }).join('') || '<div class="chart-empty">Keine Währungsdaten.</div>';
 
-    <div class="card">
+  const preTripRows = stats.preTripCategories.map(c => `
+    <div class="stat-row">
+      <div class="stat-row-top">
+        <div class="stat-row-name"><span>${escapeHtml(c.icon)} ${escapeHtml(c.name)} <small style="color:var(--text-muted)">(${c.count}×)</small></span></div>
+        <div class="stat-row-val">${escapeHtml(formatMoney(c.totalEur, 'EUR', 0))}</div>
+      </div>
+      <div class="bar-track"><div class="bar-fill" style="width:${(c.totalEur / maxPreCat) * 100}%;background:#c084fc"></div></div>
+    </div>
+  `).join('') || '<div class="chart-empty">Keine Vorab / Forecast-Einträge.</div>';
+
+  const memberRows = stats.members.map(m => `
+    <div class="stat-row">
+      <div class="stat-row-top">
+        <div class="stat-row-name"><span>👤 ${escapeHtml(m.name)} <small style="color:var(--text-muted)">(${m.count}×)</small></span></div>
+        <div class="stat-row-val">${escapeHtml(formatMoney(m.totalEur, 'EUR', 0))}</div>
+      </div>
+      <div class="bar-track"><div class="bar-fill" style="width:${(m.totalEur / maxMember) * 100}%;background:#34d399"></div></div>
+    </div>
+  `).join('') || '<div class="chart-empty">Keine Daten.</div>';
+
+  const freqRows = stats.frequentItems.map(it => `
+    <div class="stat-row">
+      <div class="stat-row-top">
+        <div class="stat-row-name"><span>${escapeHtml(it.title)}</span></div>
+        <div class="stat-row-val">${it.count}× <small>· ${escapeHtml(formatMoney(it.totalEur, 'EUR', 0))} (Ø ${escapeHtml(formatMoney(it.totalEur / it.count, 'EUR'))})</small></div>
+      </div>
+    </div>
+  `).join('') || '<div class="chart-empty">Noch keine Einträge.</div>';
+
+  const cards = [];
+
+  if (w.has('highlights')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Highlights</h2>
         <span class="card-sub">${stats.expenseCount} Einträge</span>
@@ -698,9 +790,42 @@ function renderStats() {
           <div class="hl-sub" style="color:var(--accent-purple)">Vorab: ${escapeHtml(formatMoney(stats.preTripEur, 'EUR', 0))}</div>
         </div>
       </div>
-    </div>
+    </div>`);
+  }
 
-    <div class="card">
+  if (w.has('budgetGauge')) {
+    const pctUsed = stats.budgetEur > 0 ? Math.min(100, (stats.totalEur / stats.budgetEur) * 100) : 0;
+    const isOver = stats.budgetEur > 0 && stats.remainingBudgetEur < 0;
+    cards.push(`<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Budget-Status &amp; Hochrechnung</h2>
+        <span class="card-sub">${stats.budgetEur > 0 ? `${pctUsed.toFixed(0)}% verbraucht` : 'Kein Budget gesetzt'}</span>
+      </div>
+      <div class="hl-grid">
+        <div class="hl-tile">
+          <div class="hl-label">Verbleibend</div>
+          <div class="hl-val ${isOver ? 'c-red' : 'c-green'}">${stats.budgetEur > 0 ? escapeHtml(formatMoney(stats.remainingBudgetEur, 'EUR', 0)) : '—'}</div>
+          <div class="hl-sub">${stats.budgetEur > 0 ? `von ${escapeHtml(formatMoney(stats.budgetEur, 'EUR', 0))}` : ''}</div>
+        </div>
+        <div class="hl-tile">
+          <div class="hl-label">Hochrechnung (Gesamt)</div>
+          <div class="hl-val c-sand">${escapeHtml(formatMoney(stats.projectedTotalEur, 'EUR', 0))}</div>
+          <div class="hl-sub">bei ${escapeHtml(formatMoney(stats.avgDailyOnTripEur, 'EUR'))}/Tag</div>
+        </div>
+        <div class="hl-tile">
+          <div class="hl-label">Tagesbudget-Ziel</div>
+          <div class="hl-val c-sky">${stats.dailyBudgetTargetEur > 0 ? escapeHtml(formatMoney(stats.dailyBudgetTargetEur, 'EUR')) : '—'}</div>
+          <div class="hl-sub">${stats.remainingDays !== null ? `${stats.remainingDays} Tage übrig` : `${stats.elapsedDays} Tage vergangen`}</div>
+        </div>
+      </div>
+      ${stats.budgetEur > 0 ? `<div class="daily-meter" style="margin-top:12px;">
+        <div class="daily-meter-track"><div class="daily-meter-fill ${isOver ? 'over' : 'under'}" style="width:${pctUsed}%"></div></div>
+      </div>` : ''}
+    </div>`);
+  }
+
+  if (w.has('categories')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Ausgaben nach Kategorie</h2>
         <span class="card-sub">Antippen für Einzeleinträge</span>
@@ -710,63 +835,143 @@ function renderStats() {
         <div class="cat-legend">${catRows}</div>
       </div>
       ${catDrillHtml}
-    </div>
+    </div>`);
+  }
 
-    <div class="card">
+  if (w.has('burnDown')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Budget-Verlauf (Burn-Down)</h2>
         <span class="card-sub">Kumuliert vs. Planlinie</span>
       </div>
       <div class="trend-scroll">${burnDownSvg}</div>
-    </div>
+    </div>`);
+  }
 
-    <div class="card">
+  if (w.has('dailyTrend')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Tagesverlauf (vor Ort)</h2>
         <span class="card-sub">Balken antippen für Tagesliste</span>
       </div>
       <div class="trend-scroll">${trendSvg}</div>
       ${dayDrillHtml}
-    </div>
+    </div>`);
+  }
 
-    <div class="card">
+  if (w.has('monthlyTrend')) {
+    cards.push(`<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Monatsverlauf</h2>
+        <span class="card-sub">Blau: vor Ort · Lila: vorab</span>
+      </div>
+      <div class="trend-scroll">${monthlySvg}</div>
+    </div>`);
+  }
+
+  if (w.has('weekday')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Wochentags-Analyse</h2>
         <span class="card-sub">Wann gebt ihr am meisten aus?</span>
       </div>
       <div class="trend-scroll">${weekdaySvg}</div>
-    </div>
+    </div>`);
+  }
 
-    <div class="card">
+  if (w.has('countries')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Statistik pro Land</h2>
         <span class="card-sub">Antippen für Einträge (${stats.countries.length})</span>
       </div>
       <div class="cat-legend">${countryRows}</div>
       ${countryDrillHtml}
-    </div>
+    </div>`);
+  }
 
-    <div class="card">
+  if (w.has('currencies')) {
+    cards.push(`<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Währungen &amp; Beträge</h2>
+        <span class="card-sub">${stats.currencies.length} Währungen</span>
+      </div>
+      <div class="cat-legend">${curRows}</div>
+    </div>`);
+  }
+
+  if (w.has('topExpenses')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Top 5 Einzelausgaben</h2>
       </div>
       <div class="list-stack">
         ${top5.length ? top5.map(e => renderExpenseRowHtml(e, catMap, { showDate: true })).join('') : '<div class="chart-empty">Keine Daten.</div>'}
       </div>
-    </div>
+    </div>`);
+  }
 
-    <div class="card">
+  if (w.has('frequentItems')) {
+    cards.push(`<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Häufigste Einträge</h2>
+        <span class="card-sub">Nach Anzahl &amp; Ø-Preis</span>
+      </div>
+      <div class="cat-legend">${freqRows}</div>
+    </div>`);
+  }
+
+  if (w.has('preTripBreakdown')) {
+    cards.push(`<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Vorab / Forecast-Aufschlüsselung</h2>
+        <span class="card-sub">${escapeHtml(formatMoney(stats.preTripEur, 'EUR', 0))} gesamt</span>
+      </div>
+      <div class="cat-legend">${preTripRows}</div>
+    </div>`);
+  }
+
+  if (w.has('payments')) {
+    cards.push(`<div class="card">
       <div class="card-header">
         <h2 class="card-title">Zahlungsmittel</h2>
       </div>
       <div class="cat-legend">${payRows}</div>
+    </div>`);
+  }
+
+  if (w.has('members')) {
+    cards.push(`<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Einträge nach Person</h2>
+        <span class="card-sub">Reine Übersicht</span>
+      </div>
+      <div class="cat-legend">${memberRows}</div>
+    </div>`);
+  }
+
+  el.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <div class="chip-row" style="flex:1;min-width:0;">
+        <button type="button" class="chip ${ui.statsTimeframe === 'all' ? 'active' : ''}" data-stf="all">Gesamt</button>
+        <button type="button" class="chip ${ui.statsTimeframe === 'month' ? 'active' : ''}" data-stf="month">Dieser Monat</button>
+        <button type="button" class="chip ${ui.statsTimeframe === 'week7' ? 'active' : ''}" data-stf="week7">Letzte 7 Tage</button>
+        <button type="button" class="chip ${ui.statsTimeframe === 'ontrip' ? 'active' : ''}" data-stf="ontrip">Vor Ort</button>
+        <button type="button" class="chip forecast ${ui.statsTimeframe === 'pretrip' ? 'active' : ''}" data-stf="pretrip">Vorab</button>
+      </div>
+      <button type="button" id="customizeStatsBtn" class="hero-customize-btn" style="flex-shrink:0;" title="Statistiken anpassen">⚙️ Anpassen</button>
     </div>
+
+    ${cards.length ? cards.join('\n') : `<div class="card empty-state"><div class="empty-icon">📊</div><div>Keine Statistiken ausgewählt.</div><button type="button" class="btn btn-primary btn-sm" id="customizeStatsEmptyBtn" style="margin-top:10px;">⚙️ Statistiken auswählen</button></div>`}
 
     <div class="stats-actions">
       <button type="button" class="btn btn-primary" id="exportPdfBtn">📄 Export als PDF</button>
       <button type="button" class="btn btn-secondary" id="exportCsvBtn">📥 Export als CSV</button>
     </div>
   `;
+
+  el.querySelector('#customizeStatsBtn')?.addEventListener('click', openStatsCustomizeModal);
+  el.querySelector('#customizeStatsEmptyBtn')?.addEventListener('click', openStatsCustomizeModal);
 
   el.querySelectorAll('[data-stf]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -778,12 +983,15 @@ function renderStats() {
     });
   });
 
-  el.querySelector('#exportPdfBtn').addEventListener('click', () => exportInfographicPdf(trip, scopedExpenses));
+  // PDF nutzt exakt die gewählten Statistik-Kacheln & Zeitraum
+  el.querySelector('#exportPdfBtn').addEventListener('click', () => exportInfographicPdf(trip, scopedExpenses, enabledList));
+
+  // CSV enthält IMMER absolut alle verfügbaren Daten dieser Reise!
   el.querySelector('#exportCsvBtn').addEventListener('click', () => {
-    const csv = buildTripCsv(trip, scopedExpenses);
+    const csv = buildTripCsv(trip, state.expenses);
     const slug = (trip.name || 'reise').toLowerCase().replace(/[^a-z0-9]+/g, '-');
     downloadCsv(`worldbereiser-${slug}-${todayISO()}.csv`, csv);
-    showToast('CSV heruntergeladen (Gemini-ready)');
+    showToast(`CSV heruntergeladen (${state.expenses.length} Einträge)`);
   });
 
   // Interaktives Kategorie-Drill-Down

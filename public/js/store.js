@@ -87,6 +87,18 @@ const DEFAULT_HERO_WIDGETS = [
   'surplus'
 ];
 
+const DEFAULT_STATS_WIDGETS = [
+  'highlights',
+  'budgetGauge',
+  'categories',
+  'burnDown',
+  'dailyTrend',
+  'weekday',
+  'countries',
+  'topExpenses',
+  'payments'
+];
+
 export const state = {
   authReady: false,
   user: null,
@@ -105,7 +117,8 @@ export const state = {
     lastCountryName: initialPrefs.lastCountryName || '',
     lastPaymentMethod: initialPrefs.lastPaymentMethod ?? '',
     activeTripId: initialPrefs.activeTripId || null,
-    heroWidgets: Array.isArray(initialPrefs.heroWidgets) ? initialPrefs.heroWidgets : [...DEFAULT_HERO_WIDGETS]
+    heroWidgets: Array.isArray(initialPrefs.heroWidgets) ? initialPrefs.heroWidgets : [...DEFAULT_HERO_WIDGETS],
+    statsWidgets: Array.isArray(initialPrefs.statsWidgets) ? initialPrefs.statsWidgets : [...DEFAULT_STATS_WIDGETS]
   }
 };
 
