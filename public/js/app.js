@@ -26,6 +26,7 @@ import {
   joinTripByCode,
   saveExpense,
   deleteExpense,
+  deleteSpreadGroup,
   importExpensesBatch,
   saveRecurringRule,
   materializeRecurringRule,
@@ -34,6 +35,7 @@ import {
   updatePrefs
 } from './store.js';
 import {
+  addDaysISO,
   daysBetweenInclusive,
   escapeHtml,
   formatDateDE,
@@ -44,7 +46,13 @@ import {
   todayISO
 } from './utils.js';
 import { detectLocationCurrency, getExchangeRateToEur } from './fx.js';
-import { computeTripStats, renderDailyTrendSvg, renderDonutSvg } from './charts.js';
+import {
+  computeTripStats,
+  renderBurnDownSvg,
+  renderDailyTrendSvg,
+  renderDonutSvg,
+  renderWeekdaySvg
+} from './charts.js';
 import { buildTripCsv, downloadCsv, mapCsvRowsToExpenses, parseCsvText } from './csv.js';
 import { exportInfographicPdf } from './pdf.js';
 
@@ -53,11 +61,25 @@ const ui = {
   tab: 'overview',
   filter: 'all', // all | today | ontrip | pretrip
   search: '',
+  statsTimeframe: 'all', // all | month | week7 | ontrip | pretrip
   selectedStatCat: null,
+  selectedStatCountry: null,
+  selectedStatDay: null,
   authMode: 'login', // login | register
   detectedGeo: null,
   pendingJoinCode: new URLSearchParams(window.location.search).get('join') || ''
 };
+
+const HERO_WIDGET_DEFS = [
+  { id: 'today', label: 'Heute ausgegeben (vor Ort)' },
+  { id: 'surplus', label: 'Überschuss / Unterdeckung (Badge)' },
+  { id: 'dailyRestVsOrig', label: 'Tagesbudget: Rest vs. Original (Ladebalken)' },
+  { id: 'budgetBar', label: 'Gesamtbudget-Ladebalken (Vor Ort vs. Vorab)' },
+  { id: 'total', label: 'Kachel: Gesamt (inkl. Vorab)' },
+  { id: 'avgDaily', label: 'Kachel: Ø / Tag (vor Ort)' },
+  { id: 'preTrip', label: 'Kachel: Vorab / Forecast' },
+  { id: 'remainingDays', label: 'Kachel: Rest/Tag oder Tagesziel' }
+];
 
 let toastTimer = null;
 function showToast(msg, ms = 2800) {
@@ -67,6 +89,19 @@ function showToast(msg, ms = 2800) {
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
+}
+
+// Helper: Modal header with back arrow (←) top-left + close button
+function modalHeaderHtml(title) {
+  return `
+    <div class="modal-head">
+      <div class="modal-head-left">
+        <button type="button" class="modal-back" data-close-modal aria-label="Zurück" title="Zurück">←</button>
+        <h2>${escapeHtml(title)}</h2>
+      </div>
+      <button type="button" class="modal-close" data-close-modal aria-label="Schließen">×</button>
+    </div>
+  `;
 }
 
 // ---------- Service Worker ----------
@@ -130,14 +165,12 @@ document.getElementById('emailAuthForm').addEventListener('submit', async (e) =>
 
 // ---------- Global Controls ----------
 document.getElementById('syncBtn').addEventListener('click', () => manualSync());
+document.getElementById('globalSearchBtn').addEventListener('click', () => openGlobalSearchModal());
 document.getElementById('tripSwitcherBtn').addEventListener('click', () => switchTab('trips'));
 document.getElementById('fabAdd').addEventListener('click', () => {
   const trip = getActiveTrip();
-  if (!trip) {
-    openTripModal();
-  } else {
-    openExpenseModal();
-  }
+  if (!trip) openTripModal();
+  else openExpenseModal();
 });
 
 document.querySelectorAll('.nav-btn').forEach(btn => {
@@ -161,6 +194,9 @@ function openModal(html) {
   modalSheet.innerHTML = html;
   modalOverlay.classList.remove('hidden');
   document.body.style.overflow = 'hidden';
+  modalSheet.querySelectorAll('[data-close-modal]').forEach(btn => {
+    btn.addEventListener('click', closeModal);
+  });
 }
 
 function closeModal() {
@@ -176,6 +212,38 @@ modalOverlay.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !modalOverlay.classList.contains('hidden')) closeModal();
 });
+
+// Helper: Render single expense row button
+function renderExpenseRowHtml(e, catMap, { showDate = false } = {}) {
+  const cat = catMap.get(e.categoryId) || { name: 'Andere Ausgaben', icon: '📦' };
+  const curInfo = getCurrencyInfo(e.currency);
+  const showOrig = e.currency && e.currency !== 'EUR';
+  const flag = e.countryCode ? countryCodeToFlag(e.countryCode) : '';
+  const splitLabel = e.spreadGroupId
+    ? `Tag ${e.spreadDayIndex || 1}/${e.spreadDays || 1}`
+    : (e.spreadDays > 1 ? `${e.spreadDays} Tage` : '');
+  return `
+    <button type="button" class="expense-item ${e.isPreTrip ? 'pre-trip' : ''}" data-edit-exp="${escapeHtml(e.id)}">
+      <div class="exp-icon">${escapeHtml(cat.icon)}</div>
+      <div class="exp-body">
+        <div class="exp-title">${escapeHtml(e.title)}</div>
+        <div class="exp-meta">
+          ${showDate ? `<span>${escapeHtml(formatDateDE(e.date, { short: true }))} ·</span>` : ''}
+          <span>${escapeHtml(cat.name)}</span>
+          ${flag ? `<span>${flag}</span>` : ''}
+          ${e.paymentMethod ? `<span>· ${escapeHtml(e.paymentMethod)}</span>` : ''}
+          ${e.isPreTrip ? `<span class="tag tag-pre">Vorab</span>` : ''}
+          ${splitLabel ? `<span class="tag tag-spread">${escapeHtml(splitLabel)}</span>` : ''}
+          ${e.recurringId ? `<span class="tag tag-rec">↻</span>` : ''}
+        </div>
+      </div>
+      <div class="exp-amounts">
+        <div class="exp-eur">${escapeHtml(formatMoney(e.amountEur, 'EUR'))}</div>
+        ${showOrig ? `<div class="exp-orig">${escapeHtml(formatMoney(e.amount, e.currency))} ${curInfo.flag}</div>` : ''}
+      </div>
+    </button>
+  `;
+}
 
 // ---------- Topbar Sync Renderer ----------
 function renderTopbar() {
@@ -202,6 +270,80 @@ function renderTopbar() {
   } else {
     syncLabel.textContent = timeStr ? `Sync ${timeStr}` : 'Sync';
   }
+}
+
+// ---------- Global Search Modal ----------
+function openGlobalSearchModal() {
+  const trip = getActiveTrip();
+  if (!trip) {
+    showToast('Bitte zuerst eine Reise auswählen.');
+    return;
+  }
+  const catMap = new Map((trip.categories || []).map(c => [c.id, c]));
+
+  openModal(`
+    ${modalHeaderHtml('Alle Einträge durchsuchen')}
+    <div class="field">
+      <input id="globalSearchInput" type="search" class="search-input" placeholder="Titel, Kategorie, Land, Währung, Notiz…" autocomplete="off" autofocus />
+    </div>
+    <div id="globalSearchSummary" class="search-summary"></div>
+    <div id="globalSearchResults" class="list-stack" style="max-height:55dvh;overflow-y:auto;"></div>
+  `);
+
+  const input = modalSheet.querySelector('#globalSearchInput');
+  const summary = modalSheet.querySelector('#globalSearchSummary');
+  const resultsBox = modalSheet.querySelector('#globalSearchResults');
+
+  const runSearch = () => {
+    const q = input.value.trim().toLowerCase();
+    const matches = state.expenses.filter(e => {
+      if (!q) return true;
+      const cat = catMap.get(e.categoryId);
+      const hay = `${e.title} ${cat?.name || ''} ${e.countryName || ''} ${e.countryCode || ''} ${e.paymentMethod || ''} ${e.note || ''} ${e.currency || ''} ${e.date || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+    const sumEur = matches.reduce((s, e) => s + (Number(e.amountEur) || 0), 0);
+    summary.innerHTML = `<span>${matches.length} ${matches.length === 1 ? 'Treffer' : 'Treffer'}</span><strong>Summe: ${escapeHtml(formatMoney(sumEur, 'EUR'))}</strong>`;
+    resultsBox.innerHTML = matches.length
+      ? matches.slice(0, 80).map(e => renderExpenseRowHtml(e, catMap, { showDate: true })).join('')
+      : `<div class="empty-state" style="padding:20px;">Keine passenden Einträge gefunden.</div>`;
+    resultsBox.querySelectorAll('[data-edit-exp]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const exp = state.expenses.find(x => x.id === btn.dataset.editExp);
+        if (exp) openExpenseModal(exp);
+      });
+    });
+  };
+
+  input.addEventListener('input', runSearch);
+  runSearch();
+  setTimeout(() => input.focus(), 80);
+}
+
+// ---------- Hero Customize Modal ----------
+function openHeroCustomizeModal() {
+  const current = new Set(state.prefs.heroWidgets || []);
+  const rows = HERO_WIDGET_DEFS.map(w => `
+    <label class="toggle-row" style="cursor:pointer;">
+      <span style="font-size:14px;">${escapeHtml(w.label)}</span>
+      <input type="checkbox" data-hero-w="${escapeHtml(w.id)}" ${current.has(w.id) ? 'checked' : ''} />
+    </label>
+  `).join('');
+
+  openModal(`
+    ${modalHeaderHtml('Übersicht anpassen')}
+    <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">Wähle aus, welche Kennzahlen und Ladebalken oben auf der Startseite angezeigt werden sollen.</p>
+    <div id="heroWidgetsForm">${rows}</div>
+    <button type="button" id="saveHeroWidgetsBtn" class="btn btn-primary btn-block" style="margin-top:8px;">Auswahl speichern</button>
+  `);
+
+  modalSheet.querySelector('#saveHeroWidgetsBtn').addEventListener('click', () => {
+    const selected = [...modalSheet.querySelectorAll('[data-hero-w]:checked')].map(el => el.dataset.heroW);
+    updatePrefs({ heroWidgets: selected });
+    closeModal();
+    showToast('Übersicht angepasst');
+    renderOverview();
+  });
 }
 
 // ---------- Empty Trip Onboarding ----------
@@ -231,24 +373,68 @@ function renderOverview() {
 
   const stats = computeTripStats(trip, state.expenses);
   const catMap = new Map((trip.categories || []).map(c => [c.id, c]));
+  const w = new Set(state.prefs.heroWidgets || ['today', 'surplus', 'dailyRestVsOrig', 'budgetBar', 'total', 'avgDaily', 'preTrip']);
+
   const isOver = stats.budgetEur > 0 && stats.remainingBudgetEur < 0;
   const pctOn = stats.budgetEur > 0 ? Math.min(100, (stats.onTripEur / stats.budgetEur) * 100) : 0;
   const pctPre = stats.budgetEur > 0 ? Math.min(100 - pctOn, (stats.preTripEur / stats.budgetEur) * 100) : 0;
   const pctOver = isOver ? Math.min(100, (Math.abs(stats.remainingBudgetEur) / stats.budgetEur) * 100) : 0;
 
-  const badgeHtml = stats.budgetEur > 0
-    ? (isOver
-        ? `<span class="hero-badge over">▲ ${escapeHtml(formatMoney(Math.abs(stats.remainingBudgetEur), 'EUR', 0))} drüber</span>`
-        : `<span class="hero-badge ok">✓ ${escapeHtml(formatMoney(stats.remainingBudgetEur, 'EUR', 0))} frei</span>`)
-    : `<span class="hero-badge neutral">Kein Budget gesetzt</span>`;
+  const badgeHtml = w.has('surplus')
+    ? (stats.budgetEur > 0
+        ? (isOver
+            ? `<span class="hero-badge over">▲ ${escapeHtml(formatMoney(Math.abs(stats.remainingBudgetEur), 'EUR', 0))} drüber</span>`
+            : `<span class="hero-badge ok">✓ ${escapeHtml(formatMoney(stats.remainingBudgetEur, 'EUR', 0))} frei</span>`)
+        : `<span class="hero-badge neutral">Kein Budget</span>`)
+    : '';
+
+  // Tagesbudget Rest vs. Original Ladebalken
+  let dailyMeterHtml = '';
+  if (w.has('dailyRestVsOrig') && stats.dailyBudgetTargetEur > 0) {
+    const origDaily = stats.dailyBudgetTargetEur;
+    const restToday = origDaily - stats.todayEur;
+    const overToday = restToday < 0;
+    const pctToday = Math.min(100, (stats.todayEur / origDaily) * 100);
+    dailyMeterHtml = `
+      <div class="daily-meter">
+        <div class="daily-meter-top">
+          <span>Tagesbudget heute: <strong>${escapeHtml(formatMoney(stats.todayEur, 'EUR'))}</strong> / ${escapeHtml(formatMoney(origDaily, 'EUR'))}</span>
+          <strong class="${overToday ? 'c-red' : 'c-green'}">${overToday ? `${escapeHtml(formatMoney(restToday, 'EUR'))}` : `+${escapeHtml(formatMoney(restToday, 'EUR'))} frei`}</strong>
+        </div>
+        <div class="daily-meter-track">
+          <div class="daily-meter-fill ${overToday ? 'over' : 'under'}" style="width:${pctToday}%"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Mini KPI tiles
+  const miniTiles = [];
+  if (w.has('total')) {
+    miniTiles.push(`<div class="kpi-mini"><div class="kpi-mini-label">Gesamt (inkl. Vorab)</div><div class="kpi-mini-val c-sky">${escapeHtml(formatMoney(stats.totalEur, 'EUR', 0))}</div></div>`);
+  }
+  if (w.has('avgDaily')) {
+    miniTiles.push(`<div class="kpi-mini"><div class="kpi-mini-label">Ø / Tag (vor Ort)</div><div class="kpi-mini-val c-sand">${escapeHtml(formatMoney(stats.avgDailyOnTripEur, 'EUR'))}</div></div>`);
+  }
+  if (w.has('preTrip')) {
+    miniTiles.push(`<div class="kpi-mini"><div class="kpi-mini-label">Vorab / Forecast</div><div class="kpi-mini-val c-purple">${escapeHtml(formatMoney(stats.preTripEur, 'EUR', 0))}</div></div>`);
+  }
+  if (w.has('remainingDays')) {
+    miniTiles.push(`<div class="kpi-mini"><div class="kpi-mini-label">${stats.remainingDays !== null && stats.budgetEur > 0 ? `Rest/Tag (${stats.remainingDays} T.)` : 'Tagesziel'}</div><div class="kpi-mini-val ${stats.remainingDailyAllowanceEur < 0 ? 'c-red' : 'c-green'}">${
+      stats.remainingDays !== null && stats.budgetEur > 0
+        ? escapeHtml(formatMoney(stats.remainingDailyAllowanceEur, 'EUR'))
+        : stats.dailyBudgetTargetEur > 0
+          ? escapeHtml(formatMoney(stats.dailyBudgetTargetEur, 'EUR'))
+          : '—'
+    }</div></div>`);
+  }
 
   // Filter expenses
   const today = todayISO();
   const q = ui.search.trim().toLowerCase();
   const filtered = state.expenses.filter(e => {
     if (ui.filter === 'today') {
-      const end = e.endDate && e.endDate >= e.date ? e.endDate : e.date;
-      if (!(e.date <= today && end >= today) || e.isPreTrip) return false;
+      if (e.date !== today || e.isPreTrip) return false;
     } else if (ui.filter === 'ontrip' && e.isPreTrip) {
       return false;
     } else if (ui.filter === 'pretrip' && !e.isPreTrip) {
@@ -275,32 +461,7 @@ function renderOverview() {
     ? sortedDays.map(day => {
         const items = groups.get(day);
         const daySum = items.reduce((s, e) => s + (Number(e.amountEur) || 0), 0);
-        const rows = items.map(e => {
-          const cat = catMap.get(e.categoryId) || { name: 'Andere Ausgaben', icon: '📦' };
-          const curInfo = getCurrencyInfo(e.currency);
-          const showOrig = e.currency && e.currency !== 'EUR';
-          const flag = e.countryCode ? countryCodeToFlag(e.countryCode) : '';
-          return `
-            <button type="button" class="expense-item ${e.isPreTrip ? 'pre-trip' : ''}" data-edit-exp="${escapeHtml(e.id)}">
-              <div class="exp-icon">${escapeHtml(cat.icon)}</div>
-              <div class="exp-body">
-                <div class="exp-title">${escapeHtml(e.title)}</div>
-                <div class="exp-meta">
-                  <span>${escapeHtml(cat.name)}</span>
-                  ${flag ? `<span>${flag}</span>` : ''}
-                  ${e.paymentMethod ? `<span>· ${escapeHtml(e.paymentMethod)}</span>` : ''}
-                  ${e.isPreTrip ? `<span class="tag tag-pre">Vorab</span>` : ''}
-                  ${e.spreadDays > 1 ? `<span class="tag tag-spread">${e.spreadDays} Tage</span>` : ''}
-                  ${e.recurringId ? `<span class="tag tag-rec">↻</span>` : ''}
-                </div>
-              </div>
-              <div class="exp-amounts">
-                <div class="exp-eur">${escapeHtml(formatMoney(e.amountEur, 'EUR'))}</div>
-                ${showOrig ? `<div class="exp-orig">${escapeHtml(formatMoney(e.amount, e.currency))} ${curInfo.flag}</div>` : ''}
-              </div>
-            </button>
-          `;
-        }).join('');
+        const rows = items.map(e => renderExpenseRowHtml(e, catMap)).join('');
         return `
           <div class="day-group">
             <div class="day-header">
@@ -321,13 +482,20 @@ function renderOverview() {
     <div class="card hero">
       <div class="hero-top">
         <div>
-          <div class="hero-label">Heute ausgegeben (vor Ort)</div>
-          <div class="hero-today">${escapeHtml(formatMoney(stats.todayEur, 'EUR'))}</div>
+          ${w.has('today')
+            ? `<div class="hero-label">Heute ausgegeben (vor Ort)</div><div class="hero-today">${escapeHtml(formatMoney(stats.todayEur, 'EUR'))}</div>`
+            : `<div class="hero-label">Reise-Übersicht</div><div class="hero-today" style="font-size:24px;">${escapeHtml(trip.name)}</div>`
+          }
         </div>
-        ${badgeHtml}
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;">
+          ${badgeHtml}
+          <button type="button" id="customizeHeroBtn" class="hero-customize-btn">⚙️ Anpassen</button>
+        </div>
       </div>
 
-      ${stats.budgetEur > 0 ? `
+      ${dailyMeterHtml}
+
+      ${w.has('budgetBar') && stats.budgetEur > 0 ? `
       <div class="budget-bar-wrap">
         <div class="budget-track">
           <div class="budget-seg-on" style="width:${pctOn}%"></div>
@@ -336,35 +504,12 @@ function renderOverview() {
         </div>
         <div class="budget-legend">
           <span><span class="dot" style="background:var(--accent-sky)"></span>Vor Ort: ${escapeHtml(formatMoney(stats.onTripEur, 'EUR', 0))}</span>
-          <span><span class="dot" style="background:var(--accent-purple)"></span>Vorab/Forecast: ${escapeHtml(formatMoney(stats.preTripEur, 'EUR', 0))}</span>
+          <span><span class="dot" style="background:var(--accent-purple)"></span>Vorab: ${escapeHtml(formatMoney(stats.preTripEur, 'EUR', 0))}</span>
           <span>Budget: ${escapeHtml(formatMoney(stats.budgetEur, 'EUR', 0))}</span>
         </div>
       </div>` : ''}
 
-      <div class="kpi-mini-grid">
-        <div class="kpi-mini">
-          <div class="kpi-mini-label">Gesamt (inkl. Vorab)</div>
-          <div class="kpi-mini-val c-sky">${escapeHtml(formatMoney(stats.totalEur, 'EUR', 0))}</div>
-        </div>
-        <div class="kpi-mini">
-          <div class="kpi-mini-label">Ø / Tag (vor Ort)</div>
-          <div class="kpi-mini-val c-sand">${escapeHtml(formatMoney(stats.avgDailyOnTripEur, 'EUR'))}</div>
-        </div>
-        <div class="kpi-mini">
-          <div class="kpi-mini-label">Vorab / Forecast</div>
-          <div class="kpi-mini-val c-purple">${escapeHtml(formatMoney(stats.preTripEur, 'EUR', 0))}</div>
-        </div>
-        <div class="kpi-mini">
-          <div class="kpi-mini-label">${stats.remainingDays !== null && stats.budgetEur > 0 ? `Rest/Tag (${stats.remainingDays} T.)` : 'Tagesziel'}</div>
-          <div class="kpi-mini-val ${stats.remainingDailyAllowanceEur < 0 ? 'c-red' : 'c-green'}">${
-            stats.remainingDays !== null && stats.budgetEur > 0
-              ? escapeHtml(formatMoney(stats.remainingDailyAllowanceEur, 'EUR'))
-              : stats.dailyBudgetTargetEur > 0
-                ? escapeHtml(formatMoney(stats.dailyBudgetTargetEur, 'EUR'))
-                : '—'
-          }</div>
-        </div>
-      </div>
+      ${miniTiles.length ? `<div class="kpi-mini-grid">${miniTiles.join('')}</div>` : ''}
     </div>
 
     <div class="toolbar">
@@ -374,13 +519,14 @@ function renderOverview() {
         <button type="button" class="chip ${ui.filter === 'ontrip' ? 'active' : ''}" data-filter="ontrip">Vor Ort</button>
         <button type="button" class="chip forecast ${ui.filter === 'pretrip' ? 'active' : ''}" data-filter="pretrip">Vorab / Forecast</button>
       </div>
-      <input id="searchExpensesInput" type="search" class="search-input" placeholder="Suchen nach Titel, Kategorie, Land, Notiz…" value="${escapeHtml(ui.search)}" />
+      <input id="searchExpensesInput" type="search" class="search-input" placeholder="Schnellsuche nach Titel, Kategorie, Land, Notiz…" value="${escapeHtml(ui.search)}" />
     </div>
 
     ${listHtml}
   `;
 
   bindCommonActions(el);
+  el.querySelector('#customizeHeroBtn')?.addEventListener('click', openHeroCustomizeModal);
   el.querySelectorAll('[data-filter]').forEach(btn => {
     btn.addEventListener('click', () => {
       ui.filter = btn.dataset.filter;
@@ -405,7 +551,22 @@ function renderOverview() {
   });
 }
 
-// ---------- View 2: Stats ----------
+// ---------- View 2: Interactive Statistics ----------
+function filterExpensesByTimeframe(expenses, tf) {
+  const today = todayISO();
+  if (tf === 'month') {
+    const ym = today.slice(0, 7);
+    return expenses.filter(e => (e.date || '').startsWith(ym));
+  }
+  if (tf === 'week7') {
+    const start = addDaysISO(today, -6);
+    return expenses.filter(e => (e.date || '') >= start && (e.date || '') <= today);
+  }
+  if (tf === 'ontrip') return expenses.filter(e => !e.isPreTrip);
+  if (tf === 'pretrip') return expenses.filter(e => e.isPreTrip);
+  return expenses;
+}
+
 function renderStats() {
   const el = document.getElementById('view-stats');
   const trip = getActiveTrip();
@@ -415,12 +576,58 @@ function renderStats() {
     return;
   }
 
-  const stats = computeTripStats(trip, state.expenses);
+  const scopedExpenses = filterExpensesByTimeframe(state.expenses, ui.statsTimeframe);
+  const catMap = new Map((trip.categories || []).map(c => [c.id, c]));
+  const stats = computeTripStats(trip, scopedExpenses);
+
   const donutSvg = renderDonutSvg(stats.categories, stats.totalEur);
   const trendSvg = renderDailyTrendSvg(stats.dailySeries, stats.dailyBudgetTargetEur);
+  const burnDownSvg = renderBurnDownSvg(stats.dailySeries, stats.availableForDailyBudgetEur, stats.totalTripDays);
+  const weekdaySvg = renderWeekdaySvg(scopedExpenses);
+
   const maxCountry = stats.countries[0]?.totalEur || 1;
   const maxCat = stats.categories[0]?.totalEur || 1;
   const maxPay = stats.payments[0]?.totalEur || 1;
+
+  // Drill-down: Kategorie
+  let catDrillHtml = '';
+  if (ui.selectedStatCat) {
+    const cat = stats.categories.find(c => c.id === ui.selectedStatCat);
+    const items = scopedExpenses.filter(e => (e.categoryId || 'andere') === ui.selectedStatCat).slice(0, 15);
+    if (cat && items.length) {
+      catDrillHtml = `<div class="drilldown-box">
+        <div class="drilldown-head"><span>${escapeHtml(cat.icon)} ${escapeHtml(cat.name)} (${items.length})</span><button type="button" class="btn btn-secondary btn-sm" id="closeCatDrill">Schließen</button></div>
+        ${items.map(e => renderExpenseRowHtml(e, catMap, { showDate: true })).join('')}
+      </div>`;
+    }
+  }
+
+  // Drill-down: Land
+  let countryDrillHtml = '';
+  if (ui.selectedStatCountry) {
+    const country = stats.countries.find(c => c.code === ui.selectedStatCountry);
+    const items = scopedExpenses.filter(e => (e.countryCode || 'XX').toUpperCase() === ui.selectedStatCountry).slice(0, 15);
+    if (country && items.length) {
+      countryDrillHtml = `<div class="drilldown-box">
+        <div class="drilldown-head"><span>${escapeHtml(country.flag)} ${escapeHtml(country.name)} (${items.length})</span><button type="button" class="btn btn-secondary btn-sm" id="closeCountryDrill">Schließen</button></div>
+        ${items.map(e => renderExpenseRowHtml(e, catMap, { showDate: true })).join('')}
+      </div>`;
+    }
+  }
+
+  // Drill-down: Tag
+  let dayDrillHtml = '';
+  if (ui.selectedStatDay) {
+    const items = scopedExpenses.filter(e => e.date === ui.selectedStatDay && !e.isPreTrip);
+    const sum = items.reduce((s, e) => s + (Number(e.amountEur) || 0), 0);
+    dayDrillHtml = `<div class="drilldown-box">
+      <div class="drilldown-head"><span>${escapeHtml(formatDateDE(ui.selectedStatDay, { withWeekday: true }))} · ${escapeHtml(formatMoney(sum, 'EUR'))}</span><button type="button" class="btn btn-secondary btn-sm" id="closeDayDrill">Schließen</button></div>
+      ${items.length ? items.map(e => renderExpenseRowHtml(e, catMap)).join('') : '<div style="font-size:12px;color:var(--text-muted);">Keine Einzeleinträge an diesem Tag.</div>'}
+    </div>`;
+  }
+
+  // Top 5 Einzelausgaben
+  const top5 = [...scopedExpenses].sort((a, b) => (Number(b.amountEur) || 0) - (Number(a.amountEur) || 0)).slice(0, 5);
 
   const catRows = stats.categories.map(c => {
     const pct = stats.totalEur > 0 ? (c.totalEur / stats.totalEur) * 100 : 0;
@@ -436,15 +643,18 @@ function renderStats() {
     `;
   }).join('') || '<div class="chart-empty">Noch keine Kategoriedaten.</div>';
 
-  const countryRows = stats.countries.map(c => `
-    <div class="stat-row">
-      <div class="stat-row-top">
-        <div class="stat-row-name"><span>${escapeHtml(c.flag)} ${escapeHtml(c.name)} ${c.days > 0 ? `<small style="color:var(--text-muted)">(${c.days} T.)</small>` : ''}</span></div>
-        <div class="stat-row-val">${escapeHtml(formatMoney(c.totalEur, 'EUR', 0))}${c.avgPerDay > 0 ? ` <small>· Ø ${escapeHtml(formatMoney(c.avgPerDay, 'EUR', 0))}/T</small>` : ''}</div>
+  const countryRows = stats.countries.map(c => {
+    const isActive = ui.selectedStatCountry === c.code;
+    return `
+      <div class="stat-row ${isActive ? 'active' : ''}" data-stat-country="${escapeHtml(c.code)}">
+        <div class="stat-row-top">
+          <div class="stat-row-name"><span>${escapeHtml(c.flag)} ${escapeHtml(c.name)} ${c.days > 0 ? `<small style="color:var(--text-muted)">(${c.days} T.)</small>` : ''}</span></div>
+          <div class="stat-row-val">${escapeHtml(formatMoney(c.totalEur, 'EUR', 0))}${c.avgPerDay > 0 ? ` <small>· Ø ${escapeHtml(formatMoney(c.avgPerDay, 'EUR', 0))}/T</small>` : ''}</div>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${(c.totalEur / maxCountry) * 100}%;background:linear-gradient(90deg,#38bdf8,#34d399)"></div></div>
       </div>
-      <div class="bar-track"><div class="bar-fill" style="width:${(c.totalEur / maxCountry) * 100}%;background:linear-gradient(90deg,#38bdf8,#34d399)"></div></div>
-    </div>
-  `).join('') || '<div class="chart-empty">Noch keine Länderdaten.</div>';
+    `;
+  }).join('') || '<div class="chart-empty">Noch keine Länderdaten.</div>';
 
   const payRows = stats.payments.map(p => `
     <div class="stat-row">
@@ -457,6 +667,14 @@ function renderStats() {
   `).join('') || '<div class="chart-empty">Keine Daten.</div>';
 
   el.innerHTML = `
+    <div class="chip-row">
+      <button type="button" class="chip ${ui.statsTimeframe === 'all' ? 'active' : ''}" data-stf="all">Gesamt</button>
+      <button type="button" class="chip ${ui.statsTimeframe === 'month' ? 'active' : ''}" data-stf="month">Dieser Monat</button>
+      <button type="button" class="chip ${ui.statsTimeframe === 'week7' ? 'active' : ''}" data-stf="week7">Letzte 7 Tage</button>
+      <button type="button" class="chip ${ui.statsTimeframe === 'ontrip' ? 'active' : ''}" data-stf="ontrip">Vor Ort</button>
+      <button type="button" class="chip forecast ${ui.statsTimeframe === 'pretrip' ? 'active' : ''}" data-stf="pretrip">Vorab</button>
+    </div>
+
     <div class="stats-actions">
       <button type="button" class="btn btn-primary" id="exportPdfBtn">📄 Infografik-PDF</button>
       <button type="button" class="btn btn-secondary" id="exportCsvBtn">📥 CSV (Gemini)</button>
@@ -489,28 +707,56 @@ function renderStats() {
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Ausgaben nach Kategorie</h2>
-        <span class="card-sub">Antippen für Details</span>
+        <span class="card-sub">Antippen für Einzeleinträge</span>
       </div>
       <div class="donut-wrap">
         <div id="donutBox">${donutSvg}</div>
         <div class="cat-legend">${catRows}</div>
       </div>
+      ${catDrillHtml}
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Budget-Verlauf (Burn-Down)</h2>
+        <span class="card-sub">Kumuliert vs. Planlinie</span>
+      </div>
+      <div class="trend-scroll">${burnDownSvg}</div>
     </div>
 
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Tagesverlauf (vor Ort)</h2>
-        <span class="card-sub">Letzte 21 aktive Tage</span>
+        <span class="card-sub">Balken antippen für Tagesliste</span>
       </div>
       <div class="trend-scroll">${trendSvg}</div>
+      ${dayDrillHtml}
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Wochentags-Analyse</h2>
+        <span class="card-sub">Wann gebt ihr am meisten aus?</span>
+      </div>
+      <div class="trend-scroll">${weekdaySvg}</div>
     </div>
 
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Statistik pro Land</h2>
-        <span class="card-sub">${stats.countries.length} ${stats.countries.length === 1 ? 'Land' : 'Länder'}</span>
+        <span class="card-sub">Antippen für Einträge (${stats.countries.length})</span>
       </div>
       <div class="cat-legend">${countryRows}</div>
+      ${countryDrillHtml}
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Top 5 Einzelausgaben</h2>
+      </div>
+      <div class="list-stack">
+        ${top5.length ? top5.map(e => renderExpenseRowHtml(e, catMap, { showDate: true })).join('') : '<div class="chart-empty">Keine Daten.</div>'}
+      </div>
     </div>
 
     <div class="card">
@@ -521,48 +767,64 @@ function renderStats() {
     </div>
   `;
 
-  el.querySelector('#exportPdfBtn').addEventListener('click', () => exportInfographicPdf(trip, state.expenses));
+  el.querySelectorAll('[data-stf]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      ui.statsTimeframe = btn.dataset.stf;
+      ui.selectedStatCat = null;
+      ui.selectedStatCountry = null;
+      ui.selectedStatDay = null;
+      renderStats();
+    });
+  });
+
+  el.querySelector('#exportPdfBtn').addEventListener('click', () => exportInfographicPdf(trip, scopedExpenses));
   el.querySelector('#exportCsvBtn').addEventListener('click', () => {
-    const csv = buildTripCsv(trip, state.expenses);
+    const csv = buildTripCsv(trip, scopedExpenses);
     const slug = (trip.name || 'reise').toLowerCase().replace(/[^a-z0-9]+/g, '-');
     downloadCsv(`worldbereiser-${slug}-${todayISO()}.csv`, csv);
     showToast('CSV heruntergeladen (Gemini-ready)');
   });
 
-  // Interaktives Donut-Highlighting
-  const highlightCat = (catId) => {
-    ui.selectedStatCat = ui.selectedStatCat === catId ? null : catId;
-    const cat = stats.categories.find(c => c.id === ui.selectedStatCat);
-    const centerLabel = el.querySelector('.donut-center-label');
-    const centerVal = el.querySelector('.donut-center-val');
-    el.querySelectorAll('.donut-seg').forEach(seg => {
-      const match = !ui.selectedStatCat || seg.dataset.catId === ui.selectedStatCat;
-      seg.classList.toggle('active', ui.selectedStatCat && match);
-      seg.classList.toggle('dim', ui.selectedStatCat && !match);
+  // Interaktives Kategorie-Drill-Down
+  el.querySelectorAll('.donut-seg, [data-stat-cat]').forEach(node => {
+    node.addEventListener('click', () => {
+      const catId = node.dataset.catId || node.dataset.statCat;
+      ui.selectedStatCat = ui.selectedStatCat === catId ? null : catId;
+      renderStats();
     });
-    el.querySelectorAll('[data-stat-cat]').forEach(row => {
-      row.classList.toggle('active', row.dataset.statCat === ui.selectedStatCat);
-    });
-    if (centerLabel && centerVal) {
-      if (cat) {
-        centerLabel.textContent = `${cat.icon} ${cat.name.slice(0, 14)}`;
-        centerVal.textContent = formatMoney(cat.totalEur, 'EUR', 0);
-      } else {
-        centerLabel.textContent = 'Gesamt';
-        centerVal.textContent = formatMoney(stats.totalEur, 'EUR', 0);
-      }
-    }
-  };
-
-  el.querySelectorAll('.donut-seg').forEach(seg => {
-    seg.addEventListener('click', () => highlightCat(seg.dataset.catId));
   });
-  el.querySelectorAll('[data-stat-cat]').forEach(row => {
-    row.addEventListener('click', () => highlightCat(row.dataset.statCat));
+  el.querySelector('#closeCatDrill')?.addEventListener('click', () => { ui.selectedStatCat = null; renderStats(); });
+
+  // Interaktives Länder-Drill-Down
+  el.querySelectorAll('[data-stat-country]').forEach(row => {
+    row.addEventListener('click', () => {
+      const code = row.dataset.statCountry;
+      ui.selectedStatCountry = ui.selectedStatCountry === code ? null : code;
+      renderStats();
+    });
+  });
+  el.querySelector('#closeCountryDrill')?.addEventListener('click', () => { ui.selectedStatCountry = null; renderStats(); });
+
+  // Interaktiver Klick auf Tagesbalken
+  el.querySelectorAll('[data-trend-date]').forEach(bar => {
+    bar.addEventListener('click', () => {
+      const d = bar.dataset.trendDate;
+      ui.selectedStatDay = ui.selectedStatDay === d ? null : d;
+      renderStats();
+    });
+  });
+  el.querySelector('#closeDayDrill')?.addEventListener('click', () => { ui.selectedStatDay = null; renderStats(); });
+
+  // Klickbare Einträge in Drill-Down & Top 5
+  el.querySelectorAll('[data-edit-exp]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const exp = state.expenses.find(x => x.id === btn.dataset.editExp);
+      if (exp) openExpenseModal(exp);
+    });
   });
 }
 
-// ---------- View 3: Trips & Recurring ----------
+// ---------- View 3: Trips & Recurring (OHNE Teilen/Beitreten – jetzt in Mehr!) ----------
 function renderTrips() {
   const el = document.getElementById('view-trips');
   const active = getActiveTrip();
@@ -590,26 +852,6 @@ function renderTrips() {
       </div>
     `;
   }).join('');
-
-  const inviteSection = active ? `
-    <div class="card">
-      <div class="card-header">
-        <h2 class="card-title">Reise teilen (${escapeHtml(active.name)})</h2>
-      </div>
-      <p style="margin:0 0 10px;font-size:13px;color:var(--text-secondary);">Teile den Code oder Link mit Svenja oder anderen Mitreisenden, damit ihr gemeinsam in Echtzeit buchen könnt.</p>
-      <div class="invite-box">
-        <div>
-          <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;">Einladungscode</div>
-          <div class="invite-code">${escapeHtml(active.inviteCode || '—')}</div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-primary btn-sm" id="copyInviteLinkBtn">Link kopieren</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="shareInviteBtn">Teilen</button>
-          ${active.ownerId === state.user?.uid ? `<button type="button" class="btn btn-secondary btn-sm" id="regenInviteBtn">Neu</button>` : ''}
-        </div>
-      </div>
-    </div>
-  ` : '';
 
   const recurringHtml = active ? `
     <div class="card">
@@ -658,18 +900,6 @@ function renderTrips() {
       </div>
     </div>
 
-    ${inviteSection}
-
-    <div class="card">
-      <div class="card-header">
-        <h2 class="card-title">Geteilter Reise beitreten</h2>
-      </div>
-      <form id="joinTripForm" style="display:flex;gap:8px;">
-        <input id="joinCodeInput" type="text" class="search-input" placeholder="Einladungscode (z. B. AB12CD34EF)" value="${escapeHtml(ui.pendingJoinCode)}" style="text-transform:uppercase;font-family:var(--font-mono);" />
-        <button type="submit" class="btn btn-sand">Beitreten</button>
-      </form>
-    </div>
-
     ${recurringHtml}
   `;
 
@@ -695,48 +925,19 @@ function renderTrips() {
       showToast('Reise gelöscht');
     });
   });
-  el.querySelector('#joinTripForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const code = el.querySelector('#joinCodeInput').value.trim();
-    if (!code) return;
-    try {
-      const res = await joinTripByCode(code);
-      ui.pendingJoinCode = '';
-      if (window.location.search.includes('join=')) {
-        window.history.replaceState({}, '', window.location.pathname);
-      }
-      showToast(`Reise „${res.tripName}“ beigetreten!`);
-      switchTab('overview');
-    } catch (err) {
-      showToast(err.message || 'Beitritt fehlgeschlagen');
-    }
-  });
   if (active) {
-    const shareUrl = `${window.location.origin}/?join=${active.inviteCode}`;
-    el.querySelector('#copyInviteLinkBtn')?.addEventListener('click', async () => {
-      await navigator.clipboard?.writeText(shareUrl).catch(() => {});
-      showToast('Einladungslink kopiert!');
-    });
-    el.querySelector('#shareInviteBtn')?.addEventListener('click', async () => {
-      if (navigator.share) {
-        await navigator.share({ title: `Reise „${active.name}“`, text: `Tritt unserer Reise „${active.name}“ in WOrLdBEReiser Ausgaben bei! Code: ${active.inviteCode}`, url: shareUrl }).catch(() => {});
-      } else {
-        await navigator.clipboard?.writeText(shareUrl).catch(() => {});
-        showToast('Einladungslink kopiert!');
-      }
-    });
-    el.querySelector('#regenInviteBtn')?.addEventListener('click', async () => {
-      if (!confirm('Neuen Einladungscode generieren? Der alte Link wird ungültig.')) return;
-      await regenerateInviteCode(active);
-      showToast('Neuer Code erstellt');
-    });
     el.querySelector('#newRecurringBtn')?.addEventListener('click', () => openRecurringModal(active));
     el.querySelectorAll('[data-gen-rec]').forEach(btn => {
       btn.addEventListener('click', async () => {
         const rule = state.recurring.find(x => x.id === btn.dataset.genRec);
         if (!rule) return;
-        const count = await materializeRecurringRule(active.id, rule, 'all');
-        showToast(count > 0 ? `${count} Termine als Forecast/Buchung erzeugt` : 'Alle Termine bereits vorhanden');
+        btn.disabled = true;
+        try {
+          const count = await materializeRecurringRule(active.id, rule, 'all');
+          showToast(count > 0 ? `${count} Termine erzeugt` : 'Alle Termine bereits vorhanden');
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
     el.querySelectorAll('[data-del-rec]').forEach(btn => {
@@ -749,7 +950,7 @@ function renderTrips() {
   }
 }
 
-// ---------- View 4: Settings ----------
+// ---------- View 4: Settings / Mehr (inkl. Reise teilen & beitreten!) ----------
 function renderSettings() {
   const el = document.getElementById('view-settings');
   const trip = getActiveTrip();
@@ -770,6 +971,26 @@ function renderSettings() {
     </span>
   `).join('') : '';
 
+  const inviteSection = trip ? `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Reise teilen (${escapeHtml(trip.name)})</h2>
+      </div>
+      <p style="margin:0 0 10px;font-size:13px;color:var(--text-secondary);">Teile den Code oder Link mit Svenja oder anderen Mitreisenden, damit ihr gemeinsam in Echtzeit buchen könnt.</p>
+      <div class="invite-box">
+        <div>
+          <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;">Einladungscode</div>
+          <div class="invite-code">${escapeHtml(trip.inviteCode || '—')}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" id="copyInviteLinkBtn">Link kopieren</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="shareInviteBtn">Teilen</button>
+          ${trip.ownerId === state.user?.uid ? `<button type="button" class="btn btn-secondary btn-sm" id="regenInviteBtn">Neu</button>` : ''}
+        </div>
+      </div>
+    </div>
+  ` : '';
+
   el.innerHTML = `
     <div class="card">
       <div class="user-row">
@@ -780,6 +1001,18 @@ function renderSettings() {
         </div>
         <button type="button" class="btn btn-secondary btn-sm" id="logoutBtn">Abmelden</button>
       </div>
+    </div>
+
+    ${inviteSection}
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Geteilter Reise beitreten</h2>
+      </div>
+      <form id="joinTripForm" style="display:flex;gap:8px;">
+        <input id="joinCodeInput" type="text" class="search-input" placeholder="Einladungscode (z. B. AB12CD34EF)" value="${escapeHtml(ui.pendingJoinCode)}" style="text-transform:uppercase;font-family:var(--font-mono);" />
+        <button type="submit" class="btn btn-sand">Beitreten</button>
+      </form>
     </div>
 
     ${trip ? `
@@ -842,9 +1075,49 @@ function renderSettings() {
   el.querySelector('#logoutBtn').addEventListener('click', () => logout());
   el.querySelector('#settingsSyncBtn').addEventListener('click', () => manualSync());
 
+  el.querySelector('#joinTripForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const code = el.querySelector('#joinCodeInput').value.trim();
+    if (!code) return;
+    const btn = e.target.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    try {
+      const res = await joinTripByCode(code);
+      ui.pendingJoinCode = '';
+      if (window.location.search.includes('join=')) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+      showToast(`Reise „${res.tripName}“ beigetreten!`);
+      switchTab('overview');
+    } catch (err) {
+      showToast(err.message || 'Beitritt fehlgeschlagen');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   if (!trip) return;
 
-  // Rename category on blur/change
+  const shareUrl = `${window.location.origin}/?join=${trip.inviteCode}`;
+  el.querySelector('#copyInviteLinkBtn')?.addEventListener('click', async () => {
+    await navigator.clipboard?.writeText(shareUrl).catch(() => {});
+    showToast('Einladungslink kopiert!');
+  });
+  el.querySelector('#shareInviteBtn')?.addEventListener('click', async () => {
+    if (navigator.share) {
+      await navigator.share({ title: `Reise „${trip.name}“`, text: `Tritt unserer Reise „${trip.name}“ in WOrLdBEReiser Ausgaben bei! Code: ${trip.inviteCode}`, url: shareUrl }).catch(() => {});
+    } else {
+      await navigator.clipboard?.writeText(shareUrl).catch(() => {});
+      showToast('Einladungslink kopiert!');
+    }
+  });
+  el.querySelector('#regenInviteBtn')?.addEventListener('click', async () => {
+    if (!confirm('Neuen Einladungscode generieren? Der alte Link wird ungültig.')) return;
+    await regenerateInviteCode(trip);
+    showToast('Neuer Code erstellt');
+  });
+
+  // Rename category
   el.querySelectorAll('[data-rename-cat]').forEach(input => {
     input.addEventListener('change', async () => {
       const catId = input.dataset.renameCat;
@@ -945,17 +1218,14 @@ function renderSettings() {
 function bindCommonActions(root) {
   root.querySelectorAll('[data-action="new-trip"]').forEach(b => b.addEventListener('click', () => openTripModal()));
   root.querySelectorAll('[data-action="new-expense"]').forEach(b => b.addEventListener('click', () => openExpenseModal()));
-  root.querySelectorAll('[data-action="join-trip-prompt"]').forEach(b => b.addEventListener('click', () => switchTab('trips')));
+  root.querySelectorAll('[data-action="join-trip-prompt"]').forEach(b => b.addEventListener('click', () => switchTab('settings')));
 }
 
 // ---------- Emoji Picker Modal ----------
 function openEmojiPickerModal(onPick) {
   const buttons = EMOJI_PICKER_LIST.map(em => `<button type="button" class="emoji-btn" data-em="${em}">${em}</button>`).join('');
   openModal(`
-    <div class="modal-head">
-      <h2>Icon auswählen</h2>
-      <button type="button" class="modal-close" id="closeModalBtn">×</button>
-    </div>
+    ${modalHeaderHtml('Icon auswählen')}
     <div class="emoji-grid">${buttons}</div>
     <div class="field" style="margin-top:14px;">
       <label for="customEmojiInput">Oder eigenes Emoji einfügen</label>
@@ -965,7 +1235,6 @@ function openEmojiPickerModal(onPick) {
       </div>
     </div>
   `);
-  modalSheet.querySelector('#closeModalBtn').addEventListener('click', closeModal);
   modalSheet.querySelectorAll('[data-em]').forEach(btn => {
     btn.addEventListener('click', () => {
       closeModal();
@@ -991,7 +1260,6 @@ async function openExpenseModal(existing = null) {
   let selectedCat = existing?.categoryId || categories[0]?.id || 'andere';
   let currentCurrency = existing?.currency || state.prefs.lastCurrency || trip.defaultCurrency || 'EUR';
   let currentCountryCode = existing?.countryCode || state.prefs.lastCountryCode || '';
-  let currentCountryName = existing?.countryName || state.prefs.lastCountryName || '';
   let currentDate = existing?.date || todayISO();
   let currentRateToEur = existing?.exchangeRateToEur || 1;
   let currentRateDate = existing?.rateDate || currentDate;
@@ -1019,15 +1287,22 @@ async function openExpenseModal(existing = null) {
     </button>
   `).join('');
 
-  openModal(`
-    <div class="modal-head">
-      <h2>${isEdit ? 'Ausgabe bearbeiten' : 'Neue Ausgabe'}</h2>
-      <button type="button" class="modal-close" id="closeModalBtn">×</button>
+  // Banner für geteilte Mehrtags-Einträge: zeigt Gesamtsumme des Haupteintrags!
+  const spreadBanner = existing?.spreadGroupId ? `
+    <div class="spread-banner">
+      <strong>Gesamtsumme des Haupteintrags: ${escapeHtml(formatMoney(existing.spreadTotalEur || existing.amountEur, 'EUR'))}</strong>
+      ${existing.currency && existing.currency !== 'EUR' ? ` (${escapeHtml(formatMoney(existing.spreadTotalAmount || existing.amount, existing.currency))})` : ''}
+      <small>Teil ${existing.spreadDayIndex || 1} von ${existing.spreadDays || 1} aufgeteilten Tageseinträgen · hier unten steht der Tagesanteil.</small>
     </div>
+  ` : '';
+
+  openModal(`
+    ${modalHeaderHtml(isEdit ? 'Ausgabe bearbeiten' : 'Neue Ausgabe')}
+    ${spreadBanner}
     <form id="expenseForm">
       <div class="row-amount">
         <div class="field">
-          <label for="expAmount">Betrag</label>
+          <label for="expAmount">${existing?.spreadGroupId ? 'Tagesanteil' : 'Betrag'}</label>
           <input id="expAmount" type="number" step="0.01" min="0.01" required class="amount-big" placeholder="0,00" value="${existing ? existing.amount : ''}" autofocus />
         </div>
         <div class="field">
@@ -1061,10 +1336,11 @@ async function openExpenseModal(existing = null) {
           <label for="expDate">Datum</label>
           <input id="expDate" type="date" required value="${currentDate}" />
         </div>
+        ${!isEdit ? `
         <div class="field">
           <label for="expEndDate">Verteilen bis (optional)</label>
-          <input id="expEndDate" type="date" value="${existing?.endDate && existing.endDate > existing.date ? existing.endDate : ''}" />
-        </div>
+          <input id="expEndDate" type="date" value="" />
+        </div>` : `<div></div>`}
       </div>
       <div id="spreadHint" style="font-size:12px;color:var(--accent-sky);margin:-6px 0 10px;"></div>
 
@@ -1092,9 +1368,10 @@ async function openExpenseModal(existing = null) {
         <textarea id="expNote" maxlength="1000" placeholder="Details, Ort, Wechselkurs-Info…">${escapeHtml(existing?.note || '')}</textarea>
       </div>
 
-      <div style="display:flex;gap:10px;margin-top:8px;">
-        ${isEdit ? `<button type="button" id="deleteExpBtn" class="btn btn-danger">Löschen</button>` : ''}
-        <button type="submit" class="btn btn-primary" style="flex:1;">${isEdit ? 'Änderungen speichern' : 'Ausgabe speichern'}</button>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+        ${isEdit ? `<button type="button" id="deleteExpBtn" class="btn btn-danger btn-sm">${existing?.spreadGroupId ? 'Nur diesen Tag' : 'Löschen'}</button>` : ''}
+        ${isEdit && existing?.spreadGroupId ? `<button type="button" id="deleteGroupBtn" class="btn btn-danger btn-sm">Alle ${existing.spreadDays} Tage</button>` : ''}
+        <button type="submit" id="saveExpSubmitBtn" class="btn btn-primary" style="flex:1;">${isEdit ? 'Änderungen speichern' : 'Ausgabe speichern'}</button>
       </div>
     </form>
   `);
@@ -1111,8 +1388,6 @@ async function openExpenseModal(existing = null) {
   const fxOverrideInput = modalSheet.querySelector('#expRateOverride');
   const countryEl = modalSheet.querySelector('#expCountry');
 
-  modalSheet.querySelector('#closeModalBtn').addEventListener('click', closeModal);
-
   const updateFxPreview = () => {
     const val = Number(amountEl.value) || 0;
     const eur = val * currentRateToEur;
@@ -1122,13 +1397,15 @@ async function openExpenseModal(existing = null) {
       const inv = currentRateToEur > 0 ? (1 / currentRateToEur) : 0;
       fxText.textContent = `≈ ${formatMoney(eur, 'EUR')} · 1 € = ${inv.toFixed(2)} ${currencyEl.value} (${formatDateDE(currentRateDate, { short: true })}${manualOverride ? ' · manuell' : ''})`;
     }
-    const s = dateEl.value;
-    const e = endDateEl.value;
-    if (s && e && e > s && val > 0) {
-      const dCount = daysBetweenInclusive(s, e);
-      spreadHint.textContent = `Über ${dCount} Tage verteilt → je ${formatMoney(eur / dCount, 'EUR')}/Tag`;
-    } else {
-      spreadHint.textContent = '';
+    if (endDateEl) {
+      const s = dateEl.value;
+      const e = endDateEl.value;
+      if (s && e && e > s && val > 0) {
+        const dCount = daysBetweenInclusive(s, e);
+        spreadHint.textContent = `Erstellt ${dCount} Tageseinträge à ${formatMoney(eur / dCount, 'EUR')}`;
+      } else {
+        spreadHint.textContent = '';
+      }
     }
   };
 
@@ -1159,7 +1436,6 @@ async function openExpenseModal(existing = null) {
     updateFxPreview();
   };
 
-  // Auto-Geolocation nur bei neuer Ausgabe, falls noch nicht in dieser Session erkannt
   if (!isEdit) {
     refreshRate();
     if (!ui.detectedGeo && navigator.onLine) {
@@ -1172,9 +1448,7 @@ async function openExpenseModal(existing = null) {
             currencyEl.value = mappedCur;
             refreshRate(true);
           }
-          if (!countryEl.value) {
-            countryEl.value = geo.countryCode;
-          }
+          if (!countryEl.value) countryEl.value = geo.countryCode;
         }
       });
     } else if (ui.detectedGeo && !countryEl.value) {
@@ -1187,7 +1461,7 @@ async function openExpenseModal(existing = null) {
   amountEl.addEventListener('input', updateFxPreview);
   currencyEl.addEventListener('change', () => { manualOverride = false; refreshRate(true); });
   dateEl.addEventListener('change', () => { manualOverride = false; refreshRate(true); updateFxPreview(); });
-  endDateEl.addEventListener('change', updateFxPreview);
+  endDateEl?.addEventListener('change', updateFxPreview);
 
   modalSheet.querySelector('#fxOverrideToggle').addEventListener('click', () => {
     fxOverrideRow.classList.toggle('hidden');
@@ -1201,7 +1475,6 @@ async function openExpenseModal(existing = null) {
     }
   });
 
-  // Category selection
   const selectCategory = (catId) => {
     selectedCat = catId;
     modalSheet.querySelectorAll('.cat-opt').forEach(b => b.classList.toggle('selected', b.dataset.cat === catId));
@@ -1240,45 +1513,63 @@ async function openExpenseModal(existing = null) {
     setTimeout(() => acList.classList.add('hidden'), 180);
   });
 
-  // Delete
   if (isEdit) {
     modalSheet.querySelector('#deleteExpBtn').addEventListener('click', async () => {
-      if (!confirm('Diese Ausgabe wirklich löschen?')) return;
+      if (!confirm('Diesen Eintrag wirklich löschen?')) return;
       await deleteExpense(trip.id, existing.id);
       closeModal();
       showToast('Ausgabe gelöscht');
     });
+    modalSheet.querySelector('#deleteGroupBtn')?.addEventListener('click', async () => {
+      if (!confirm(`Alle ${existing.spreadDays} verknüpften Tageseinträge löschen?`)) return;
+      const cnt = await deleteSpreadGroup(trip.id, existing.spreadGroupId);
+      closeModal();
+      showToast(`${cnt} Tageseinträge gelöscht`);
+    });
   }
 
-  // Save
+  // Save with double-submit guard
+  let isSubmitting = false;
   modalSheet.querySelector('#expenseForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const amount = Number(amountEl.value);
     if (!(amount > 0)) return;
-    const cCode = countryEl.value;
-    const dateVal = dateEl.value || todayISO();
-    const endDateVal = endDateEl.value && endDateEl.value >= dateVal ? endDateEl.value : dateVal;
-
-    await saveExpense(trip.id, {
-      ...(existing || {}),
-      title: titleEl.value.trim(),
-      amount,
-      currency: currencyEl.value,
-      exchangeRateToEur: currentRateToEur,
-      amountEur: Number((amount * currentRateToEur).toFixed(2)),
-      rateDate: currentRateDate,
-      rateManualOverride: manualOverride,
-      categoryId: selectedCat,
-      countryCode: cCode,
-      countryName: cCode ? getCountryName(cCode) : '',
-      date: dateVal,
-      endDate: endDateVal,
-      isPreTrip: modalSheet.querySelector('#expPreTrip').checked,
-      paymentMethod: modalSheet.querySelector('#expPayment').value,
-      note: modalSheet.querySelector('#expNote').value.trim()
-    });
-    closeModal();
-    showToast(isEdit ? 'Ausgabe aktualisiert' : 'Ausgabe gespeichert');
+    isSubmitting = true;
+    const submitBtn = modalSheet.querySelector('#saveExpSubmitBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Speichert…';
+    try {
+      const cCode = countryEl.value;
+      const dateVal = dateEl.value || todayISO();
+      const endDateVal = endDateEl && endDateEl.value && endDateEl.value >= dateVal ? endDateEl.value : dateVal;
+      const res = await saveExpense(trip.id, {
+        ...(existing || {}),
+        title: titleEl.value.trim(),
+        amount,
+        currency: currencyEl.value,
+        exchangeRateToEur: currentRateToEur,
+        amountEur: Number((amount * currentRateToEur).toFixed(2)),
+        rateDate: currentRateDate,
+        rateManualOverride: manualOverride,
+        categoryId: selectedCat,
+        countryCode: cCode,
+        countryName: cCode ? getCountryName(cCode) : '',
+        date: dateVal,
+        endDate: endDateVal,
+        isPreTrip: modalSheet.querySelector('#expPreTrip').checked,
+        paymentMethod: modalSheet.querySelector('#expPayment').value,
+        note: modalSheet.querySelector('#expNote').value.trim()
+      });
+      closeModal();
+      showToast(isEdit ? 'Ausgabe aktualisiert' : (res.createdCount > 1 ? `${res.createdCount} Tageseinträge erstellt` : 'Ausgabe gespeichert'));
+    } catch (err) {
+      console.error(err);
+      showToast('Fehler beim Speichern');
+      isSubmitting = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = isEdit ? 'Änderungen speichern' : 'Ausgabe speichern';
+    }
   });
 }
 
@@ -1286,10 +1577,7 @@ async function openExpenseModal(existing = null) {
 function openTripModal(existing = null) {
   const isEdit = Boolean(existing);
   openModal(`
-    <div class="modal-head">
-      <h2>${isEdit ? 'Reise bearbeiten' : 'Neue Reise anlegen'}</h2>
-      <button type="button" class="modal-close" id="closeModalBtn">×</button>
-    </div>
+    ${modalHeaderHtml(isEdit ? 'Reise bearbeiten' : 'Neue Reise anlegen')}
     <form id="tripForm">
       <div class="field">
         <label for="tripName">Reisename</label>
@@ -1323,33 +1611,45 @@ function openTripModal(existing = null) {
         <label for="tripDesc">Beschreibung (optional)</label>
         <textarea id="tripDesc" maxlength="500" placeholder="Route, Ziele, Notizen…">${escapeHtml(existing?.description || '')}</textarea>
       </div>
-      <button type="submit" class="btn btn-primary btn-block">${isEdit ? 'Speichern' : 'Reise erstellen'}</button>
+      <button type="submit" id="saveTripSubmitBtn" class="btn btn-primary btn-block">${isEdit ? 'Speichern' : 'Reise erstellen'}</button>
     </form>
   `);
-  modalSheet.querySelector('#closeModalBtn').addEventListener('click', closeModal);
+  let isSubmitting = false;
   modalSheet.querySelector('#tripForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const payload = {
-      name: modalSheet.querySelector('#tripName').value.trim(),
-      startDate: modalSheet.querySelector('#tripStart').value,
-      endDate: modalSheet.querySelector('#tripEnd').value || '',
-      budgetEur: Math.max(0, Number(modalSheet.querySelector('#tripBudget').value) || 0),
-      status: modalSheet.querySelector('#tripStatus').value,
-      description: modalSheet.querySelector('#tripDesc').value.trim()
-    };
-    if (isEdit) {
-      await updateTrip(existing.id, payload);
-      showToast('Reise aktualisiert');
-    } else {
-      await createTrip(payload);
-      showToast('Reise erstellt!');
-      switchTab('overview');
+    if (isSubmitting) return;
+    isSubmitting = true;
+    const submitBtn = modalSheet.querySelector('#saveTripSubmitBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Speichert…';
+    try {
+      const payload = {
+        name: modalSheet.querySelector('#tripName').value.trim(),
+        startDate: modalSheet.querySelector('#tripStart').value,
+        endDate: modalSheet.querySelector('#tripEnd').value || '',
+        budgetEur: Math.max(0, Number(modalSheet.querySelector('#tripBudget').value) || 0),
+        status: modalSheet.querySelector('#tripStatus').value,
+        description: modalSheet.querySelector('#tripDesc').value.trim()
+      };
+      if (isEdit) {
+        await updateTrip(existing.id, payload);
+        showToast('Reise aktualisiert');
+      } else {
+        await createTrip(payload);
+        showToast('Reise erstellt!');
+        switchTab('overview');
+      }
+      closeModal();
+    } catch (err) {
+      showToast('Fehler beim Speichern');
+      isSubmitting = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = isEdit ? 'Speichern' : 'Reise erstellen';
     }
-    closeModal();
   });
 }
 
-// ---------- Recurring Expense Modal ----------
+// ---------- Recurring Expense Modal (Double-Submit Guard!) ----------
 function openRecurringModal(trip) {
   const catOptions = (trip.categories || []).map(c =>
     `<option value="${escapeHtml(c.id)}">${escapeHtml(c.icon)} ${escapeHtml(c.name)}</option>`
@@ -1362,10 +1662,7 @@ function openRecurringModal(trip) {
   ).join('');
 
   openModal(`
-    <div class="modal-head">
-      <h2>Wiederkehrende Ausgabe</h2>
-      <button type="button" class="modal-close" id="closeModalBtn">×</button>
-    </div>
+    ${modalHeaderHtml('Wiederkehrende Ausgabe')}
     <form id="recForm">
       <div class="field">
         <label for="recTitle">Titel</label>
@@ -1422,29 +1719,42 @@ function openRecurringModal(trip) {
         </div>
         <input id="recGenAll" type="checkbox" checked />
       </div>
-      <button type="submit" class="btn btn-primary btn-block">Regel speichern</button>
+      <button type="submit" id="saveRecSubmitBtn" class="btn btn-primary btn-block">Regel speichern</button>
     </form>
   `);
-  modalSheet.querySelector('#closeModalBtn').addEventListener('click', closeModal);
+  let isSubmitting = false;
   modalSheet.querySelector('#recForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const genAll = modalSheet.querySelector('#recGenAll').checked;
-    const res = await saveRecurringRule(trip.id, {
-      title: modalSheet.querySelector('#recTitle').value.trim(),
-      amount: Number(modalSheet.querySelector('#recAmount').value),
-      currency: modalSheet.querySelector('#recCurrency').value,
-      categoryId: modalSheet.querySelector('#recCat').value,
-      paymentMethod: modalSheet.querySelector('#recPm').value,
-      frequency: modalSheet.querySelector('#recFreq').value,
-      interval: 1,
-      dayOfMonth: Number(modalSheet.querySelector('#recDay').value) || 1,
-      startDate: modalSheet.querySelector('#recStart').value || todayISO(),
-      maxOccurrences: Number(modalSheet.querySelector('#recMax').value) || 0,
-      isPreTrip: false,
-      active: true
-    }, { generateMode: genAll ? 'all' : 'due' });
-    closeModal();
-    showToast(`Regel gespeichert (${res.generatedCount} Einträge erzeugt)`);
+    if (isSubmitting) return;
+    isSubmitting = true;
+    const submitBtn = modalSheet.querySelector('#saveRecSubmitBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Wird angelegt…';
+    try {
+      const genAll = modalSheet.querySelector('#recGenAll').checked;
+      const res = await saveRecurringRule(trip.id, {
+        title: modalSheet.querySelector('#recTitle').value.trim(),
+        amount: Number(modalSheet.querySelector('#recAmount').value),
+        currency: modalSheet.querySelector('#recCurrency').value,
+        categoryId: modalSheet.querySelector('#recCat').value,
+        paymentMethod: modalSheet.querySelector('#recPm').value,
+        frequency: modalSheet.querySelector('#recFreq').value,
+        interval: 1,
+        dayOfMonth: Number(modalSheet.querySelector('#recDay').value) || 1,
+        startDate: modalSheet.querySelector('#recStart').value || todayISO(),
+        maxOccurrences: Number(modalSheet.querySelector('#recMax').value) || 0,
+        isPreTrip: false,
+        active: true
+      }, { generateMode: genAll ? 'all' : 'due' });
+      closeModal();
+      showToast(res.duplicateSkipped ? 'Wird bereits angelegt…' : `Regel gespeichert (${res.generatedCount} Einträge erzeugt)`);
+    } catch (err) {
+      console.error(err);
+      showToast('Fehler beim Anlegen der Regel');
+      isSubmitting = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Regel speichern';
+    }
   });
 }
 
@@ -1463,8 +1773,8 @@ subscribe(() => {
   if (state.user) {
     authScreen.classList.add('hidden');
     appShell.classList.remove('hidden');
-    if (ui.pendingJoinCode && ui.tab !== 'trips') {
-      switchTab('trips');
+    if (ui.pendingJoinCode && ui.tab !== 'settings') {
+      switchTab('settings');
       showToast('Einladungscode erkannt – einfach auf „Beitreten“ tippen!');
       return;
     }

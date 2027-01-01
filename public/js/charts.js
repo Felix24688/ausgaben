@@ -223,7 +223,7 @@ export function renderDailyTrendSvg(dailySeries, dailyTarget = 0, { height = 160
     const over = dailyTarget > 0 && d.amount > dailyTarget;
     const fill = over ? '#fb7185' : '#38bdf8';
     const showLabel = slice.length <= 10 || i % Math.ceil(slice.length / 7) === 0 || i === slice.length - 1;
-    return `<g class="bar-group">
+    return `<g class="bar-group clickable-bar" data-trend-date="${escapeHtml(d.date)}">
       <title>${escapeHtml(formatDateDE(d.date))}: ${escapeHtml(formatMoney(d.amount, 'EUR'))}</title>
       <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="${fill}" opacity="0.92" />
       ${showLabel ? `<text x="${x + barW / 2}" y="${height - 8}" text-anchor="middle" fill="#8d99ad" font-size="10">${escapeHtml(formatDateDE(d.date, { short: true }))}</text>` : ''}
@@ -241,4 +241,97 @@ export function renderDailyTrendSvg(dailySeries, dailyTarget = 0, { height = 160
     ${bars}
     ${targetLine}
   </svg>`;
+}
+
+export function renderBurnDownSvg(dailySeries, availableBudgetEur, totalDays, { height = 170 } = {}) {
+  if (!dailySeries.length) {
+    return `<div class="chart-empty">Noch keine laufenden Ausgaben für die Budget-Kurve.</div>`;
+  }
+  const width = 460;
+  const padL = 44;
+  const padR = 16;
+  const padT = 18;
+  const padB = 26;
+  const chartW = width - padL - padR;
+  const chartH = height - padT - padB;
+
+  let cum = 0;
+  const pts = dailySeries.map((d, i) => {
+    cum += d.amount;
+    return { date: d.date, val: cum, idx: i };
+  });
+
+  const maxCum = pts[pts.length - 1].val;
+  const targetAtEnd = availableBudgetEur > 0 ? availableBudgetEur : maxCum;
+  const maxY = Math.max(maxCum, targetAtEnd, 10) * 1.12;
+  const xCount = Math.max(pts.length - 1, 1);
+
+  const toX = (i) => padL + (i / xCount) * chartW;
+  const toY = (v) => padT + (chartH - (v / maxY) * chartH);
+
+  const linePath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(p.val).toFixed(1)}`).join(' ');
+  const areaPath = `${linePath} L ${toX(pts.length - 1).toFixed(1)} ${(padT + chartH).toFixed(1)} L ${toX(0).toFixed(1)} ${(padT + chartH).toFixed(1)} Z`;
+
+  let planLine = '';
+  if (availableBudgetEur > 0) {
+    const planEnd = totalDays > 0 ? Math.min(availableBudgetEur, (availableBudgetEur / totalDays) * pts.length) : availableBudgetEur;
+    const isOver = maxCum > planEnd;
+    const strokeCol = isOver ? '#fb7185' : '#34d399';
+    planLine = `<line x1="${padL}" y1="${toY(0).toFixed(1)}" x2="${(padL + chartW).toFixed(1)}" y2="${toY(planEnd).toFixed(1)}" stroke="#eae0d0" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.7" />
+      <path d="${areaPath}" fill="${strokeCol}" opacity="0.14" />
+      <path d="${linePath}" fill="none" stroke="${strokeCol}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />`;
+  } else {
+    planLine = `<path d="${areaPath}" fill="#38bdf8" opacity="0.14" />
+      <path d="${linePath}" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />`;
+  }
+
+  return `<svg viewBox="0 0 ${width} ${height}" class="trend-svg" preserveAspectRatio="xMidYMid meet">
+    <text x="${padL - 6}" y="${padT + 6}" text-anchor="end" fill="#8d99ad" font-size="9">${escapeHtml(formatMoney(maxY, 'EUR', 0))}</text>
+    <text x="${padL - 6}" y="${padT + chartH}" text-anchor="end" fill="#8d99ad" font-size="9">0 €</text>
+    <line x1="${padL}" y1="${padT + chartH}" x2="${width - padR}" y2="${padT + chartH}" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
+    ${planLine}
+    <text x="${padL}" y="${height - 8}" text-anchor="start" fill="#8d99ad" font-size="9">${escapeHtml(formatDateDE(pts[0].date, { short: true }))}</text>
+    <text x="${width - padR}" y="${height - 8}" text-anchor="end" fill="#8d99ad" font-size="9">${escapeHtml(formatDateDE(pts[pts.length - 1].date, { short: true }))}</text>
+    <circle cx="${toX(pts.length - 1).toFixed(1)}" cy="${toY(maxCum).toFixed(1)}" r="4" fill="#f7f8fa" />
+  </svg>`;
+}
+
+export function renderWeekdaySvg(expenses, { height = 140 } = {}) {
+  const labels = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+  const totals = [0, 0, 0, 0, 0, 0, 0];
+  for (const e of expenses) {
+    if (e.isPreTrip || !e.date) continue;
+    const parts = e.date.split('-').map(Number);
+    if (parts.length !== 3) continue;
+    const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+    const wd = (dt.getDay() + 6) % 7; // Mo=0 .. So=6
+    totals[wd] += Number(e.amountEur) || 0;
+  }
+  const maxVal = Math.max(...totals, 1);
+  const hasAny = totals.some(v => v > 0);
+  if (!hasAny) {
+    return `<div class="chart-empty">Noch keine laufenden Ausgaben nach Wochentag.</div>`;
+  }
+  const width = 360;
+  const padT = 18;
+  const padB = 24;
+  const padX = 14;
+  const chartH = height - padT - padB;
+  const step = (width - padX * 2) / 7;
+  const barW = Math.min(28, step - 10);
+
+  const bars = totals.map((val, i) => {
+    const h = Math.max(2, (val / maxVal) * chartH);
+    const x = padX + i * step + (step - barW) / 2;
+    const y = padT + (chartH - h);
+    const isMax = val === maxVal;
+    return `<g>
+      <title>${labels[i]}: ${escapeHtml(formatMoney(val, 'EUR'))}</title>
+      <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="5" fill="${isMax ? '#c084fc' : '#38bdf8'}" opacity="${isMax ? '1' : '0.78'}" />
+      <text x="${x + barW / 2}" y="${height - 7}" text-anchor="middle" fill="#bcc6d6" font-size="11" font-weight="${isMax ? '700' : '400'}">${labels[i]}</text>
+      ${val > 0 ? `<text x="${x + barW / 2}" y="${Math.max(10, y - 4)}" text-anchor="middle" fill="#8d99ad" font-size="9">${Math.round(val)}€</text>` : ''}
+    </g>`;
+  }).join('');
+
+  return `<svg viewBox="0 0 ${width} ${height}" class="trend-svg" preserveAspectRatio="xMidYMid meet">${bars}</svg>`;
 }

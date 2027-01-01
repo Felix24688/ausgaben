@@ -254,7 +254,8 @@ service cloud.firestore {
       return hasOnlyAllowedFields(data, [
           'id', 'tripId',
           'title', 'amount', 'amountEur', 'exchangeRateToEur', 'currency',
-          'date', 'endDate', 'spreadDays', 'spreadStartDate', 'spreadEndDate', 'isPreTrip',
+          'date', 'endDate', 'spreadDays', 'spreadStartDate', 'spreadEndDate',
+          'spreadGroupId', 'spreadTotalAmount', 'spreadTotalEur', 'spreadDayIndex', 'isPreTrip',
           'note', 'categoryId', 'paymentMethod',
           'countryCode', 'countryName', 'location',
           'paidBy', 'paidByName',
@@ -278,6 +279,10 @@ service cloud.firestore {
         data.spreadDays is int && data.spreadDays >= 1 && data.spreadDays <= 1825 &&
         (!('spreadStartDate' in data) || data.spreadStartDate == null || data.spreadStartDate == '' || isValidDateOnly(data.spreadStartDate)) &&
         (!('spreadEndDate' in data) || data.spreadEndDate == null || data.spreadEndDate == '' || isValidDateOnly(data.spreadEndDate)) &&
+        isValidOptionalString(data, 'spreadGroupId', 0, 128) &&
+        (!('spreadTotalAmount' in data) || data.spreadTotalAmount == null || (data.spreadTotalAmount is number && data.spreadTotalAmount >= 0 && data.spreadTotalAmount <= 100000000)) &&
+        (!('spreadTotalEur' in data) || data.spreadTotalEur == null || (data.spreadTotalEur is number && data.spreadTotalEur >= 0 && data.spreadTotalEur <= 100000000)) &&
+        (!('spreadDayIndex' in data) || data.spreadDayIndex == null || (data.spreadDayIndex is int && data.spreadDayIndex >= 1 && data.spreadDayIndex <= 1825)) &&
         data.isPreTrip is bool &&
         isValidOptionalString(data, 'note', 0, 1000) &&
         isValidOptionalString(data, 'categoryId', 0, 64) &&

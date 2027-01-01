@@ -980,3 +980,138 @@ button { cursor: pointer; }
   justify-content: center;
   font-weight: 700;
 }
+
+/* ========== Topbar Actions & Global Search ========== */
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  transition: background 0.15s, border-color 0.15s;
+}
+.icon-btn:hover { background: var(--bg-surface-hover); border-color: var(--border-card); }
+
+/* ========== Modal Back Arrow ========== */
+.modal-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.modal-back {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 19px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.15s, border-color 0.15s;
+}
+.modal-back:hover { background: var(--bg-surface-hover); border-color: var(--border-card); }
+
+/* ========== Customizable Hero Daily Meter ========== */
+.hero-customize-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.hero-customize-btn:hover { border-color: var(--border-card); color: var(--text-primary); }
+
+.daily-meter {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle);
+}
+.daily-meter-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  margin-bottom: 6px;
+  gap: 8px;
+}
+.daily-meter-track {
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  position: relative;
+}
+.daily-meter-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  transition: width 0.35s ease;
+}
+.daily-meter-fill.under { background: linear-gradient(90deg, var(--accent-green), var(--accent-sky)); }
+.daily-meter-fill.over { background: linear-gradient(90deg, var(--accent-amber), var(--accent-red)); }
+
+/* ========== Split Group Info Banner ========== */
+.spread-banner {
+  background: var(--accent-sky-soft);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.spread-banner strong { color: var(--accent-sky); }
+.spread-banner small { display: block; color: var(--text-secondary); margin-top: 2px; font-size: 12px; }
+
+/* ========== Interactive Stats Drill-Down ========== */
+.clickable-bar { cursor: pointer; }
+.clickable-bar:hover rect { opacity: 1 !important; filter: brightness(1.18); }
+
+.drilldown-box {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border-card);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.drilldown-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--brand-sand);
+}
+.search-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: 4px 0 10px;
+  display: flex;
+  justify-content: space-between;
+}
+.btn[disabled] { opacity: 0.6; cursor: not-allowed; }
