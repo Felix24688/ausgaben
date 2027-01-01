@@ -141,13 +141,8 @@ service cloud.firestore {
       return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
     }
 
-    function isValidOptionalBool(data, field) {
-      return !(field in data) || data[field] is bool;
-    }
-
     function isTripMember(tripId) {
       return isAuthenticated() &&
-        exists(/databases/$(database)/documents/trips/$(tripId)) &&
         request.auth.uid in get(/databases/$(database)/documents/trips/$(tripId)).data.memberIds;
     }
 
@@ -251,7 +246,7 @@ service cloud.firestore {
     }
 
     function isValidExpense(data) {
-      return hasOnlyAllowedFields(data, [
+      return data.keys().hasOnly([
           'id', 'tripId',
           'title', 'amount', 'amountEur', 'exchangeRateToEur', 'currency',
           'date', 'endDate', 'spreadDays', 'spreadStartDate', 'spreadEndDate',
@@ -267,48 +262,24 @@ service cloud.firestore {
           'title', 'amount', 'amountEur', 'exchangeRateToEur',
           'currency', 'date', 'spreadDays', 'isPreTrip'
         ]) &&
-        isValidOptionalString(data, 'id', 0, 128) &&
-        isValidOptionalString(data, 'tripId', 0, 128) &&
-        isValidString(data.title, 1, 140) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
         data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
         data.amountEur is number && data.amountEur > 0 && data.amountEur <= 100000000 &&
         data.exchangeRateToEur is number && data.exchangeRateToEur > 0 && data.exchangeRateToEur <= 10000000 &&
-        isValidCurrencyCode(data.currency) &&
-        isValidDateOnly(data.date) &&
-        (!('endDate' in data) || data.endDate == null || data.endDate == '' || isValidDateOnly(data.endDate)) &&
+        data.currency is string && data.currency.size() == 3 &&
+        data.date is string && data.date.size() == 10 &&
         data.spreadDays is int && data.spreadDays >= 1 && data.spreadDays <= 1825 &&
-        (!('spreadStartDate' in data) || data.spreadStartDate == null || data.spreadStartDate == '' || isValidDateOnly(data.spreadStartDate)) &&
-        (!('spreadEndDate' in data) || data.spreadEndDate == null || data.spreadEndDate == '' || isValidDateOnly(data.spreadEndDate)) &&
-        isValidOptionalString(data, 'spreadGroupId', 0, 128) &&
+        data.isPreTrip is bool &&
+        (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 1000)) &&
+        (!('spreadGroupId' in data) || data.spreadGroupId == null || (data.spreadGroupId is string && data.spreadGroupId.size() <= 128)) &&
         (!('spreadTotalAmount' in data) || data.spreadTotalAmount == null || (data.spreadTotalAmount is number && data.spreadTotalAmount >= 0 && data.spreadTotalAmount <= 100000000)) &&
         (!('spreadTotalEur' in data) || data.spreadTotalEur == null || (data.spreadTotalEur is number && data.spreadTotalEur >= 0 && data.spreadTotalEur <= 100000000)) &&
         (!('spreadDayIndex' in data) || data.spreadDayIndex == null || (data.spreadDayIndex is int && data.spreadDayIndex >= 1 && data.spreadDayIndex <= 1825)) &&
-        data.isPreTrip is bool &&
-        isValidOptionalString(data, 'note', 0, 1000) &&
-        isValidOptionalString(data, 'categoryId', 0, 64) &&
-        isValidOptionalString(data, 'paymentMethod', 0, 60) &&
-        isValidOptionalString(data, 'countryCode', 0, 2) &&
-        isValidOptionalString(data, 'countryName', 0, 80) &&
-        isValidOptionalString(data, 'location', 0, 120) &&
-        isValidOptionalString(data, 'paidBy', 0, 128) &&
-        isValidOptionalString(data, 'paidByName', 0, 100) &&
-        isValidOptionalString(data, 'recurringId', 0, 128) &&
-        isValidOptionalString(data, 'recurringRuleId', 0, 128) &&
-        isValidOptionalBool(data, 'isRecurringInstance') &&
-        isValidOptionalString(data, 'rateDate', 0, 32) &&
-        isValidOptionalBool(data, 'rateManualOverride') &&
-        isValidOptionalString(data, 'fxDate', 0, 32) &&
-        isValidOptionalString(data, 'fxSource', 0, 60) &&
-        (!('tags' in data) || (data.tags is list && data.tags.size() <= 20)) &&
-        isValidOptionalString(data, 'source', 0, 40) &&
-        isValidOptionalString(data, 'createdBy', 0, 128) &&
-        isValidOptionalString(data, 'createdByName', 0, 100) &&
-        isValidOptionalNumber(data, 'createdAt', 0, 9999999999999) &&
-        isValidOptionalNumber(data, 'updatedAt', 0, 9999999999999);
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 20));
     }
 
     function isValidRecurringRule(data) {
-      return hasOnlyAllowedFields(data, [
+      return data.keys().hasOnly([
           'id', 'tripId',
           'title', 'amount', 'amountEur', 'exchangeRateToEur', 'currency',
           'frequency', 'interval', 'active',
@@ -323,35 +294,17 @@ service cloud.firestore {
         data.keys().hasAll([
           'title', 'amount', 'currency', 'frequency', 'interval', 'active'
         ]) &&
-        isValidOptionalString(data, 'id', 0, 128) &&
-        isValidOptionalString(data, 'tripId', 0, 128) &&
-        isValidString(data.title, 1, 140) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
         data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
-        (!('amountEur' in data) || data.amountEur == null || (data.amountEur is number && data.amountEur >= 0 && data.amountEur <= 100000000)) &&
-        (!('exchangeRateToEur' in data) || data.exchangeRateToEur == null || (data.exchangeRateToEur is number && data.exchangeRateToEur > 0 && data.exchangeRateToEur <= 10000000)) &&
-        isValidCurrencyCode(data.currency) &&
+        data.currency is string && data.currency.size() == 3 &&
         data.frequency in ['daily', 'weekly', 'monthly'] &&
         data.interval is int && data.interval >= 1 && data.interval <= 12 &&
         data.active is bool &&
-        (!('startDate' in data) || data.startDate == null || data.startDate == '' || isValidDateOnly(data.startDate)) &&
-        (!('endDate' in data) || data.endDate == null || data.endDate == '' || isValidDateOnly(data.endDate)) &&
-        (!('nextDueDate' in data) || data.nextDueDate == null || data.nextDueDate == '' || isValidDateOnly(data.nextDueDate)) &&
-        (!('lastGeneratedDate' in data) || data.lastGeneratedDate == null || data.lastGeneratedDate == '' || isValidDateOnly(data.lastGeneratedDate)) &&
+        (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 1000)) &&
         (!('maxOccurrences' in data) || data.maxOccurrences == null || (data.maxOccurrences is int && data.maxOccurrences >= 0 && data.maxOccurrences <= 365)) &&
         (!('dayOfMonth' in data) || data.dayOfMonth == null || (data.dayOfMonth is int && data.dayOfMonth >= 1 && data.dayOfMonth <= 31)) &&
         (!('generatedDates' in data) || (data.generatedDates is list && data.generatedDates.size() <= 400)) &&
-        (!('spreadDays' in data) || (data.spreadDays is int && data.spreadDays >= 1 && data.spreadDays <= 1825)) &&
-        isValidOptionalBool(data, 'isPreTrip') &&
-        isValidOptionalString(data, 'note', 0, 1000) &&
-        isValidOptionalString(data, 'categoryId', 0, 64) &&
-        isValidOptionalString(data, 'paymentMethod', 0, 60) &&
-        isValidOptionalString(data, 'countryCode', 0, 2) &&
-        isValidOptionalString(data, 'countryName', 0, 80) &&
-        isValidOptionalString(data, 'paidBy', 0, 128) &&
-        isValidOptionalString(data, 'paidByName', 0, 100) &&
-        isValidOptionalString(data, 'createdBy', 0, 128) &&
-        isValidOptionalNumber(data, 'createdAt', 0, 9999999999999) &&
-        isValidOptionalNumber(data, 'updatedAt', 0, 9999999999999);
+        (!('spreadDays' in data) || (data.spreadDays is int && data.spreadDays >= 1 && data.spreadDays <= 1825));
     }
 
     function isValidInvite(data) {
