@@ -676,11 +676,6 @@ function renderStats() {
       <button type="button" class="chip forecast ${ui.statsTimeframe === 'pretrip' ? 'active' : ''}" data-stf="pretrip">Vorab</button>
     </div>
 
-    <div class="stats-actions">
-      <button type="button" class="btn btn-primary" id="exportPdfBtn">📄 Infografik-PDF</button>
-      <button type="button" class="btn btn-secondary" id="exportCsvBtn">📥 CSV (Gemini)</button>
-    </div>
-
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Highlights</h2>
@@ -765,6 +760,11 @@ function renderStats() {
         <h2 class="card-title">Zahlungsmittel</h2>
       </div>
       <div class="cat-legend">${payRows}</div>
+    </div>
+
+    <div class="stats-actions">
+      <button type="button" class="btn btn-primary" id="exportPdfBtn">📄 Export als PDF</button>
+      <button type="button" class="btn btn-secondary" id="exportCsvBtn">📥 Export als CSV</button>
     </div>
   `;
 
