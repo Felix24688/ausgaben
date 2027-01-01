@@ -1326,11 +1326,11 @@ function renderSettings() {
   const user = state.user;
 
   const categoriesHtml = trip ? (trip.categories || []).map(c => `
-    <div class="cat-manage-row" data-cat-id="${escapeHtml(c.id)}">
-      <button type="button" class="cat-emoji-btn" data-pick-emoji="${escapeHtml(c.id)}" title="Icon ändern">${escapeHtml(c.icon)}</button>
-      <input type="text" class="cat-name-input" value="${escapeHtml(c.name)}" data-rename-cat="${escapeHtml(c.id)}" />
-      ${!c.isDefault ? `<button type="button" class="btn btn-danger btn-sm" data-del-cat="${escapeHtml(c.id)}">✕</button>` : ''}
-    </div>
+    <button type="button" class="cat-manage-chip" data-edit-cat="${escapeHtml(c.id)}" title="Antippen zum Bearbeiten">
+      <span class="cat-chip-dot" style="background:${c.color || '#38bdf8'}"></span>
+      <span class="cat-chip-icon">${escapeHtml(c.icon)}</span>
+      <span>${escapeHtml(c.name)}</span>
+    </button>
   `).join('') : '';
 
   const pmList = trip ? (trip.paymentMethods || []) : [];
@@ -1395,10 +1395,10 @@ function renderSettings() {
       <div class="card-header">
         <div>
           <h2 class="card-title">Kategorien verwalten</h2>
-          <div class="card-sub">Namen &amp; System-Emojis direkt anpassen</div>
+          <div class="card-sub">Chip antippen zum Umbenennen oder Icon ändern</div>
         </div>
       </div>
-      <div class="list-stack" style="margin-bottom:12px;">
+      <div class="cat-chip-wrap" style="margin-bottom:12px;">
         ${categoriesHtml}
       </div>
       <form id="addCatForm" style="display:flex;gap:8px;">
@@ -1503,37 +1503,11 @@ function renderSettings() {
     showToast('Neuer Code erstellt');
   });
 
-  // Rename category
-  el.querySelectorAll('[data-rename-cat]').forEach(input => {
-    input.addEventListener('change', async () => {
-      const catId = input.dataset.renameCat;
-      const newName = input.value.trim();
-      if (!newName) return;
-      const updated = (trip.categories || []).map(c => c.id === catId ? { ...c, name: newName } : c);
-      await updateTrip(trip.id, { categories: updated });
-      showToast('Kategorie umbenannt');
-    });
-  });
-
-  // Change category icon
-  el.querySelectorAll('[data-pick-emoji]').forEach(btn => {
+  // Edit category via clickable chip modal
+  el.querySelectorAll('[data-edit-cat]').forEach(btn => {
     btn.addEventListener('click', () => {
-      const catId = btn.dataset.pickEmoji;
-      openEmojiPickerModal(async (emoji) => {
-        const updated = (trip.categories || []).map(c => c.id === catId ? { ...c, icon: emoji } : c);
-        await updateTrip(trip.id, { categories: updated });
-        showToast('Icon aktualisiert');
-      });
-    });
-  });
-
-  // Delete custom category
-  el.querySelectorAll('[data-del-cat]').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const catId = btn.dataset.delCat;
-      const updated = (trip.categories || []).filter(c => c.id !== catId);
-      await updateTrip(trip.id, { categories: updated });
-      showToast('Kategorie gelöscht');
+      const cat = (trip.categories || []).find(c => c.id === btn.dataset.editCat);
+      if (cat) openCategoryEditModal(trip, cat);
     });
   });
 
@@ -1649,6 +1623,97 @@ function bindCommonActions(root) {
   root.querySelectorAll('[data-action="new-trip"]').forEach(b => b.addEventListener('click', () => openTripModal()));
   root.querySelectorAll('[data-action="new-expense"]').forEach(b => b.addEventListener('click', () => openExpenseModal()));
   root.querySelectorAll('[data-action="join-trip-prompt"]').forEach(b => b.addEventListener('click', () => switchTab('settings')));
+}
+
+// ---------- Category Edit Modal ----------
+function openCategoryEditModal(trip, cat) {
+  let chosenEmoji = cat.icon || '📦';
+  let chosenColor = cat.color || '#38bdf8';
+  const palette = ['#38bdf8', '#34d399', '#4ade80', '#22d3ee', '#60a5fa', '#818cf8', '#c084fc', '#e879f9', '#f472b6', '#f87171', '#fb923c', '#f59e0b', '#fbbf24', '#94a3b8'];
+
+  openModal(`
+    ${modalHeaderHtml('Kategorie bearbeiten')}
+    <form id="editCatForm">
+      <div class="field">
+        <label for="editCatName">Name</label>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span id="editCatPreviewIcon" class="cat-emoji-btn" style="display:flex;align-items:center;justify-content:center;">${escapeHtml(chosenEmoji)}</span>
+          <input id="editCatName" type="text" required maxlength="40" value="${escapeHtml(cat.name)}" style="flex:1;" />
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Farbe</label>
+        <div class="color-dot-row">
+          ${palette.map(col => `<button type="button" class="color-dot-btn ${col === chosenColor ? 'selected' : ''}" data-pick-col="${col}" style="background:${col}" aria-label="${col}"></button>`).join('')}
+        </div>
+      </div>
+
+      <div class="field">
+        <label>System-Emoji wählen</label>
+        <div class="emoji-grid" style="max-height:170px;overflow-y:auto;">
+          ${EMOJI_PICKER_LIST.map(em => `<button type="button" class="emoji-btn ${em === chosenEmoji ? 'selected' : ''}" data-pick-em="${em}">${em}</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="editCatCustomEmoji">Oder eigenes Emoji eingeben</label>
+        <input id="editCatCustomEmoji" type="text" maxlength="4" placeholder="z. B. 🧋" />
+      </div>
+
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        ${!cat.isDefault ? `<button type="button" id="deleteCatModalBtn" class="btn btn-danger btn-sm">Löschen</button>` : ''}
+        <button type="submit" class="btn btn-primary" style="flex:1;">Speichern</button>
+      </div>
+    </form>
+  `);
+
+  const previewEl = modalSheet.querySelector('#editCatPreviewIcon');
+  const customInput = modalSheet.querySelector('#editCatCustomEmoji');
+
+  modalSheet.querySelectorAll('[data-pick-col]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      chosenColor = btn.dataset.pickCol;
+      modalSheet.querySelectorAll('[data-pick-col]').forEach(b => b.classList.toggle('selected', b.dataset.pickCol === chosenColor));
+    });
+  });
+
+  modalSheet.querySelectorAll('[data-pick-em]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      chosenEmoji = btn.dataset.pickEm;
+      previewEl.textContent = chosenEmoji;
+      customInput.value = '';
+      modalSheet.querySelectorAll('[data-pick-em]').forEach(b => b.classList.toggle('selected', b.dataset.pickEm === chosenEmoji));
+    });
+  });
+
+  customInput.addEventListener('input', () => {
+    const val = customInput.value.trim();
+    if (val) {
+      chosenEmoji = val;
+      previewEl.textContent = chosenEmoji;
+    }
+  });
+
+  modalSheet.querySelector('#deleteCatModalBtn')?.addEventListener('click', async () => {
+    if (!confirm(`Kategorie „${cat.name}“ wirklich löschen?`)) return;
+    const updated = (trip.categories || []).filter(c => c.id !== cat.id);
+    await updateTrip(trip.id, { categories: updated });
+    closeModal();
+    showToast('Kategorie gelöscht');
+  });
+
+  modalSheet.querySelector('#editCatForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const newName = modalSheet.querySelector('#editCatName').value.trim();
+    if (!newName) return;
+    const updated = (trip.categories || []).map(c =>
+      c.id === cat.id ? { ...c, name: newName, icon: chosenEmoji, color: chosenColor } : c
+    );
+    await updateTrip(trip.id, { categories: updated });
+    closeModal();
+    showToast('Kategorie gespeichert');
+  });
 }
 
 // ---------- Emoji Picker Modal ----------
