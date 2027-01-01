@@ -1810,8 +1810,9 @@ async function openExpenseModal(existing = null) {
       closeModal();
       showToast(res.createdCount > 1 ? `Auf ${res.createdCount} Tage verteilt` : (isEdit ? 'Ausgabe aktualisiert' : 'Ausgabe gespeichert'));
     } catch (err) {
-      console.error(err);
-      showToast('Fehler beim Speichern');
+      console.error('Save expense failed:', err);
+      const detail = err?.code || err?.message || 'Unbekannter Fehler';
+      showToast(`Fehler beim Speichern: ${detail}`, 5000);
       isSubmitting = false;
       submitBtn.disabled = false;
       submitBtn.textContent = isEdit ? 'Änderungen speichern' : 'Ausgabe speichern';

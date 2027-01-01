@@ -469,19 +469,44 @@ export function getSpreadGroupRange(spreadGroupId) {
 }
 
 // ---------- Expense CRUD ----------
+async function commitOpsInChunks(ops, chunkSize = 400) {
+  for (let i = 0; i < ops.length; i += chunkSize) {
+    const batch = writeBatch(db);
+    for (const op of ops.slice(i, i + chunkSize)) {
+      if (op.type === 'delete') batch.delete(op.ref);
+      else batch.set(op.ref, op.data);
+    }
+    await batch.commit();
+  }
+}
+
 export async function saveExpense(tripId, expenseInput) {
   if (!state.user || !tripId) throw new Error('Keine aktive Reise');
   const now = Date.now();
-  const date = expenseInput.date || todayISO();
-  const endDate = expenseInput.endDate && expenseInput.endDate >= date ? expenseInput.endDate : date;
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(expenseInput.date || '')) ? expenseInput.date : todayISO();
+  const rawEnd = String(expenseInput.endDate || '');
+  const endDate = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) && rawEnd >= date ? rawEnd : date;
   const dayList = endDate > date ? getDateRangeList(date, endDate) : [date];
-  const oldGroupId = expenseInput.spreadGroupId || '';
-  const totalAmount = Number(expenseInput.amount);
-  const exchangeRateToEur = Number(expenseInput.exchangeRateToEur) || 1;
-  const totalEur = Number(expenseInput.amountEur) || Number((totalAmount * exchangeRateToEur).toFixed(2));
+  if (dayList.length > 1825) {
+    throw new Error('Maximal 1825 Tage (5 Jahre) aufteilbar.');
+  }
+  const oldGroupId = String(expenseInput.spreadGroupId || '');
+  const rawTotalAmount = Number(expenseInput.amount);
+  const totalAmount = Number.isFinite(rawTotalAmount) && rawTotalAmount > 0 ? rawTotalAmount : 0.01;
+  const rawRate = Number(expenseInput.exchangeRateToEur);
+  const exchangeRateToEur = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
+  const rawTotalEur = Number(expenseInput.amountEur);
+  const totalEur = Number.isFinite(rawTotalEur) && rawTotalEur > 0
+    ? rawTotalEur
+    : Number((totalAmount * exchangeRateToEur).toFixed(2));
+  const safeTotalEur = Math.max(0.01, Number(totalEur.toFixed(2)));
+  const safeCreatedAt = Number.isFinite(Number(expenseInput.createdAt)) && Number(expenseInput.createdAt) > 0
+    ? Math.floor(Number(expenseInput.createdAt))
+    : now;
 
   // Letzte Auswahl merken (Währung, Land, Zahlungsmittel)
-  const currency = String(expenseInput.currency || 'EUR').toUpperCase().slice(0, 3);
+  const rawCur = String(expenseInput.currency || 'EUR').toUpperCase().slice(0, 3);
+  const currency = /^[A-Z]{3}$/.test(rawCur) ? rawCur : 'EUR';
   const countryCode = String(expenseInput.countryCode || '').toUpperCase().slice(0, 2);
   const countryName = String(expenseInput.countryName || '').slice(0, 80);
   const paymentMethod = String(expenseInput.paymentMethod || '').slice(0, 60);
@@ -494,20 +519,20 @@ export async function saveExpense(tripId, expenseInput) {
   });
 
   const baseMeta = {
-    title: String(expenseInput.title || '').trim().slice(0, 140),
+    title: (String(expenseInput.title || '').trim() || 'Ausgabe').slice(0, 140),
     currency,
     exchangeRateToEur,
-    rateDate: expenseInput.rateDate || date,
+    rateDate: String(expenseInput.rateDate || date).slice(0, 32),
     rateManualOverride: Boolean(expenseInput.rateManualOverride),
-    categoryId: expenseInput.categoryId || 'andere',
+    categoryId: String(expenseInput.categoryId || 'andere').slice(0, 64),
     countryCode,
     countryName,
     isPreTrip: Boolean(expenseInput.isPreTrip),
     paymentMethod,
     note: String(expenseInput.note || '').slice(0, 1000),
-    recurringId: expenseInput.recurringId || '',
-    createdBy: expenseInput.createdBy || state.user.uid,
-    createdByName: expenseInput.createdByName || state.user.displayName || state.user.email || '',
+    recurringId: String(expenseInput.recurringId || '').slice(0, 128),
+    createdBy: String(expenseInput.createdBy || state.user.uid).slice(0, 128),
+    createdByName: String(expenseInput.createdByName || state.user.displayName || state.user.email || '').slice(0, 100),
     updatedAt: now
   };
 
@@ -516,19 +541,19 @@ export async function saveExpense(tripId, expenseInput) {
     const spreadGroupId = oldGroupId || generateId('grp');
     const n = dayList.length;
     const baseDailyAmt = Math.floor((totalAmount / n) * 100) / 100;
-    const baseDailyEur = Math.floor((totalEur / n) * 100) / 100;
+    const baseDailyEur = Math.floor((safeTotalEur / n) * 100) / 100;
     const remAmt = Number((totalAmount - baseDailyAmt * n).toFixed(2));
-    const remEur = Number((totalEur - baseDailyEur * n).toFixed(2));
+    const remEur = Number((safeTotalEur - baseDailyEur * n).toFixed(2));
 
-    const batch = writeBatch(db);
+    const ops = [];
 
     // Vorherige Einträge entfernen (alte Gruppe oder einzelner Originaleintrag)
     if (oldGroupId) {
       for (const old of state.expenses.filter(e => e.spreadGroupId === oldGroupId)) {
-        batch.delete(doc(db, 'trips', tripId, 'expenses', old.id));
+        ops.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', old.id) });
       }
     } else if (expenseInput.id) {
-      batch.delete(doc(db, 'trips', tripId, 'expenses', expenseInput.id));
+      ops.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', expenseInput.id) });
     }
 
     let firstCreated = null;
@@ -536,7 +561,7 @@ export async function saveExpense(tripId, expenseInput) {
       const isLast = i === n - 1;
       const dayAmt = Number((baseDailyAmt + (isLast ? remAmt : 0)).toFixed(2));
       const dayEur = Number((baseDailyEur + (isLast ? remEur : 0)).toFixed(2));
-      const id = `${spreadGroupId}_d${String(i + 1).padStart(3, '0')}`;
+      const id = `${spreadGroupId}_d${String(i + 1).padStart(4, '0')}`;
       const dIso = dayList[i];
       const payload = {
         ...baseMeta,
@@ -547,14 +572,14 @@ export async function saveExpense(tripId, expenseInput) {
         spreadDays: n,
         spreadGroupId,
         spreadTotalAmount: Number(totalAmount.toFixed(2)),
-        spreadTotalEur: Number(totalEur.toFixed(2)),
+        spreadTotalEur: safeTotalEur,
         spreadDayIndex: i + 1,
-        createdAt: (expenseInput.createdAt || now) + i
+        createdAt: safeCreatedAt + i
       };
-      batch.set(doc(db, 'trips', tripId, 'expenses', id), payload);
+      ops.push({ type: 'set', ref: doc(db, 'trips', tripId, 'expenses', id), data: payload });
       if (!firstCreated) firstCreated = { id, ...payload };
     }
-    await batch.commit();
+    await commitOpsInChunks(ops, 400);
     return { ...firstCreated, createdCount: n, wasSpread: true };
   }
 
