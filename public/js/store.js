@@ -438,15 +438,31 @@ export async function deleteTrip(tripId) {
   await deleteDoc(doc(db, 'trips', tripId));
 }
 
+export function getSpreadGroupRange(spreadGroupId) {
+  if (!spreadGroupId) return null;
+  const members = state.expenses.filter(e => e.spreadGroupId === spreadGroupId);
+  if (!members.length) return null;
+  const dates = members.map(e => e.date).filter(Boolean).sort();
+  const ref = members[0];
+  return {
+    spreadGroupId,
+    startDate: dates[0],
+    endDate: dates[dates.length - 1],
+    count: members.length,
+    totalAmount: Number(ref.spreadTotalAmount || members.reduce((s, e) => s + (Number(e.amount) || 0), 0)),
+    totalEur: Number(ref.spreadTotalEur || members.reduce((s, e) => s + (Number(e.amountEur) || 0), 0)),
+    members
+  };
+}
+
 // ---------- Expense CRUD ----------
 export async function saveExpense(tripId, expenseInput) {
   if (!state.user || !tripId) throw new Error('Keine aktive Reise');
   const now = Date.now();
   const date = expenseInput.date || todayISO();
   const endDate = expenseInput.endDate && expenseInput.endDate >= date ? expenseInput.endDate : date;
-  const isNew = !expenseInput.id;
-  const dayList = isNew && endDate > date ? getDateRangeList(date, endDate) : [date];
-  const spreadDays = isNew ? dayList.length : (Number(expenseInput.spreadDays) || daysBetweenInclusive(date, endDate));
+  const dayList = endDate > date ? getDateRangeList(date, endDate) : [date];
+  const oldGroupId = expenseInput.spreadGroupId || '';
   const totalAmount = Number(expenseInput.amount);
   const exchangeRateToEur = Number(expenseInput.exchangeRateToEur) || 1;
   const totalEur = Number(expenseInput.amountEur) || Number((totalAmount * exchangeRateToEur).toFixed(2));
@@ -464,18 +480,45 @@ export async function saveExpense(tripId, expenseInput) {
     lastPaymentMethod: paymentMethod
   });
 
-  // Mehrtags-Ausgabe beim Neuanlegen: für JEDEN Tag einen eigenen Eintrag mit geteilter Summe erstellen
-  if (isNew && dayList.length > 1) {
-    const spreadGroupId = generateId('grp');
+  const baseMeta = {
+    title: String(expenseInput.title || '').trim().slice(0, 140),
+    currency,
+    exchangeRateToEur,
+    rateDate: expenseInput.rateDate || date,
+    rateManualOverride: Boolean(expenseInput.rateManualOverride),
+    categoryId: expenseInput.categoryId || 'andere',
+    countryCode,
+    countryName,
+    isPreTrip: Boolean(expenseInput.isPreTrip),
+    paymentMethod,
+    note: String(expenseInput.note || '').slice(0, 1000),
+    recurringId: expenseInput.recurringId || '',
+    createdBy: expenseInput.createdBy || state.user.uid,
+    createdByName: expenseInput.createdByName || state.user.displayName || state.user.email || '',
+    updatedAt: now
+  };
+
+  // Fall 1: Auf mehrere Tage verteilen (neu ODER bestehenden Eintrag nachträglich verteilen/ändern)
+  if (dayList.length > 1) {
+    const spreadGroupId = oldGroupId || generateId('grp');
     const n = dayList.length;
     const baseDailyAmt = Math.floor((totalAmount / n) * 100) / 100;
     const baseDailyEur = Math.floor((totalEur / n) * 100) / 100;
-    let remAmt = Number((totalAmount - baseDailyAmt * n).toFixed(2));
-    let remEur = Number((totalEur - baseDailyEur * n).toFixed(2));
+    const remAmt = Number((totalAmount - baseDailyAmt * n).toFixed(2));
+    const remEur = Number((totalEur - baseDailyEur * n).toFixed(2));
 
     const batch = writeBatch(db);
-    let firstCreated = null;
 
+    // Vorherige Einträge entfernen (alte Gruppe oder einzelner Originaleintrag)
+    if (oldGroupId) {
+      for (const old of state.expenses.filter(e => e.spreadGroupId === oldGroupId)) {
+        batch.delete(doc(db, 'trips', tripId, 'expenses', old.id));
+      }
+    } else if (expenseInput.id) {
+      batch.delete(doc(db, 'trips', tripId, 'expenses', expenseInput.id));
+    }
+
+    let firstCreated = null;
     for (let i = 0; i < n; i++) {
       const isLast = i === n - 1;
       const dayAmt = Number((baseDailyAmt + (isLast ? remAmt : 0)).toFixed(2));
@@ -483,16 +526,9 @@ export async function saveExpense(tripId, expenseInput) {
       const id = `${spreadGroupId}_d${String(i + 1).padStart(3, '0')}`;
       const dIso = dayList[i];
       const payload = {
-        title: String(expenseInput.title || '').trim().slice(0, 140),
+        ...baseMeta,
         amount: Math.max(0.01, dayAmt),
-        currency,
         amountEur: Math.max(0.01, dayEur),
-        exchangeRateToEur,
-        rateDate: expenseInput.rateDate || date,
-        rateManualOverride: Boolean(expenseInput.rateManualOverride),
-        categoryId: expenseInput.categoryId || 'andere',
-        countryCode,
-        countryName,
         date: dIso,
         endDate: dIso,
         spreadDays: n,
@@ -500,56 +536,49 @@ export async function saveExpense(tripId, expenseInput) {
         spreadTotalAmount: Number(totalAmount.toFixed(2)),
         spreadTotalEur: Number(totalEur.toFixed(2)),
         spreadDayIndex: i + 1,
-        isPreTrip: Boolean(expenseInput.isPreTrip),
-        paymentMethod,
-        note: String(expenseInput.note || '').slice(0, 1000),
-        recurringId: expenseInput.recurringId || '',
-        createdBy: expenseInput.createdBy || state.user.uid,
-        createdByName: expenseInput.createdByName || state.user.displayName || state.user.email || '',
-        createdAt: now + i,
-        updatedAt: now
+        createdAt: (expenseInput.createdAt || now) + i
       };
       batch.set(doc(db, 'trips', tripId, 'expenses', id), payload);
       if (!firstCreated) firstCreated = { id, ...payload };
     }
     await batch.commit();
-    return { ...firstCreated, createdCount: n };
+    return { ...firstCreated, createdCount: n, wasSpread: true };
   }
 
-  // Einzelner Eintrag (oder Bearbeiten eines bestehenden Tageseintrags)
+  // Fall 2: Einzelner Tag (falls vorher verteilt war, alte Gruppe sauber auflösen!)
+  if (oldGroupId) {
+    const batch = writeBatch(db);
+    for (const old of state.expenses.filter(e => e.spreadGroupId === oldGroupId)) {
+      batch.delete(doc(db, 'trips', tripId, 'expenses', old.id));
+    }
+    const id = generateId('exp');
+    const payload = {
+      ...baseMeta,
+      amount: totalAmount,
+      amountEur: Number(totalEur.toFixed(2)),
+      date,
+      endDate: date,
+      spreadDays: 1,
+      createdAt: expenseInput.createdAt || now
+    };
+    batch.set(doc(db, 'trips', tripId, 'expenses', id), payload);
+    await batch.commit();
+    return { id, ...payload, createdCount: 1, wasSpread: false };
+  }
+
+  // Normaler einzelner Eintrag
   const id = expenseInput.id || generateId('exp');
   const payload = {
-    title: String(expenseInput.title || '').trim().slice(0, 140),
+    ...baseMeta,
     amount: totalAmount,
-    currency,
     amountEur: Number(totalEur.toFixed(2)),
-    exchangeRateToEur,
-    rateDate: expenseInput.rateDate || date,
-    rateManualOverride: Boolean(expenseInput.rateManualOverride),
-    categoryId: expenseInput.categoryId || 'andere',
-    countryCode,
-    countryName,
     date,
-    endDate: expenseInput.spreadGroupId ? date : endDate,
-    spreadDays,
-    isPreTrip: Boolean(expenseInput.isPreTrip),
-    paymentMethod,
-    note: String(expenseInput.note || '').slice(0, 1000),
-    recurringId: expenseInput.recurringId || '',
-    createdBy: expenseInput.createdBy || state.user.uid,
-    createdByName: expenseInput.createdByName || state.user.displayName || state.user.email || '',
-    createdAt: expenseInput.createdAt || now,
-    updatedAt: now
+    endDate: date,
+    spreadDays: 1,
+    createdAt: expenseInput.createdAt || now
   };
-  if (expenseInput.spreadGroupId) {
-    payload.spreadGroupId = expenseInput.spreadGroupId;
-    payload.spreadTotalAmount = Number(expenseInput.spreadTotalAmount || totalAmount);
-    payload.spreadTotalEur = Number(expenseInput.spreadTotalEur || totalEur);
-    payload.spreadDayIndex = Number(expenseInput.spreadDayIndex || 1);
-  }
-
   await setDoc(doc(db, 'trips', tripId, 'expenses', id), payload);
-  return { id, ...payload, createdCount: 1 };
+  return { id, ...payload, createdCount: 1, wasSpread: false };
 }
 
 export async function deleteExpense(tripId, expenseId) {

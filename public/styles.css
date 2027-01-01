@@ -1115,3 +1115,39 @@ button { cursor: pointer; }
   justify-content: space-between;
 }
 .btn[disabled] { opacity: 0.6; cursor: not-allowed; }
+
+/* ========== Datum + Auf Tage verteilen Button ========== */
+.date-split-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: end;
+}
+.btn-spread-toggle {
+  height: 44px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.15s;
+}
+.btn-spread-toggle:hover { border-color: var(--accent-sky); color: var(--text-primary); }
+.btn-spread-toggle.active {
+  background: var(--accent-sky-soft);
+  border-color: var(--accent-sky);
+  color: var(--accent-sky);
+}
+.spread-range-box {
+  background: rgba(56, 189, 248, 0.06);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: var(--radius-md);
+  padding: 10px 12px 4px;
+  margin-bottom: 12px;
+}

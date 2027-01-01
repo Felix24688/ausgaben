@@ -27,6 +27,7 @@ import {
   saveExpense,
   deleteExpense,
   deleteSpreadGroup,
+  getSpreadGroupRange,
   importExpensesBatch,
   saveRecurringRule,
   materializeRecurringRule,
@@ -1256,11 +1257,17 @@ async function openExpenseModal(existing = null) {
   if (!trip) return;
 
   const isEdit = Boolean(existing);
+  const groupInfo = existing?.spreadGroupId ? getSpreadGroupRange(existing.spreadGroupId) : null;
+  const isSpread = Boolean(groupInfo && groupInfo.count > 1);
+
   const categories = trip.categories || [];
   let selectedCat = existing?.categoryId || categories[0]?.id || 'andere';
   let currentCurrency = existing?.currency || state.prefs.lastCurrency || trip.defaultCurrency || 'EUR';
   let currentCountryCode = existing?.countryCode || state.prefs.lastCountryCode || '';
-  let currentDate = existing?.date || todayISO();
+  let currentDate = groupInfo ? groupInfo.startDate : (existing?.date || todayISO());
+  let currentEndDate = groupInfo ? groupInfo.endDate : '';
+  let spreadOpen = isSpread;
+  const initialAmount = groupInfo ? groupInfo.totalAmount : (existing ? existing.amount : '');
   let currentRateToEur = existing?.exchangeRateToEur || 1;
   let currentRateDate = existing?.rateDate || currentDate;
   let manualOverride = Boolean(existing?.rateManualOverride);
@@ -1287,23 +1294,21 @@ async function openExpenseModal(existing = null) {
     </button>
   `).join('');
 
-  // Banner für geteilte Mehrtags-Einträge: zeigt Gesamtsumme des Haupteintrags!
-  const spreadBanner = existing?.spreadGroupId ? `
+  const spreadBanner = groupInfo ? `
     <div class="spread-banner">
-      <strong>Gesamtsumme des Haupteintrags: ${escapeHtml(formatMoney(existing.spreadTotalEur || existing.amountEur, 'EUR'))}</strong>
-      ${existing.currency && existing.currency !== 'EUR' ? ` (${escapeHtml(formatMoney(existing.spreadTotalAmount || existing.amount, existing.currency))})` : ''}
-      <small>Teil ${existing.spreadDayIndex || 1} von ${existing.spreadDays || 1} aufgeteilten Tageseinträgen · hier unten steht der Tagesanteil.</small>
+      <strong>Haupteintrag: ${escapeHtml(formatMoney(groupInfo.totalEur, 'EUR'))}${currentCurrency !== 'EUR' ? ` (${escapeHtml(formatMoney(groupInfo.totalAmount, currentCurrency))})` : ''}</strong>
+      <small>Verteilt auf ${groupInfo.count} Tage (${escapeHtml(formatDateDE(groupInfo.startDate, { short: true }))} – ${escapeHtml(formatDateDE(groupInfo.endDate, { short: true }))}) · Änderungen gelten für den gesamten Zeitraum.</small>
     </div>
   ` : '';
 
   openModal(`
-    ${modalHeaderHtml(isEdit ? 'Ausgabe bearbeiten' : 'Neue Ausgabe')}
+    ${modalHeaderHtml(isEdit ? (groupInfo ? 'Haupteintrag bearbeiten' : 'Ausgabe bearbeiten') : 'Neue Ausgabe')}
     ${spreadBanner}
     <form id="expenseForm">
       <div class="row-amount">
         <div class="field">
-          <label for="expAmount">${existing?.spreadGroupId ? 'Tagesanteil' : 'Betrag'}</label>
-          <input id="expAmount" type="number" step="0.01" min="0.01" required class="amount-big" placeholder="0,00" value="${existing ? existing.amount : ''}" autofocus />
+          <label for="expAmount">${groupInfo ? 'Gesamtsumme' : 'Betrag'}</label>
+          <input id="expAmount" type="number" step="0.01" min="0.01" required class="amount-big" placeholder="0,00" value="${initialAmount}" autofocus />
         </div>
         <div class="field">
           <label for="expCurrency">Währung</label>
@@ -1331,18 +1336,23 @@ async function openExpenseModal(existing = null) {
         <div id="catPicker" class="cat-picker">${catGrid}</div>
       </div>
 
-      <div class="row-2">
-        <div class="field">
-          <label for="expDate">Datum</label>
+      <div class="date-split-row" style="margin-bottom:12px;">
+        <div class="field" style="margin-bottom:0;">
+          <label for="expDate">${spreadOpen ? 'Startdatum' : 'Datum'}</label>
           <input id="expDate" type="date" required value="${currentDate}" />
         </div>
-        ${!isEdit ? `
-        <div class="field">
-          <label for="expEndDate">Verteilen bis (optional)</label>
-          <input id="expEndDate" type="date" value="" />
-        </div>` : `<div></div>`}
+        <button type="button" id="toggleSpreadBtn" class="btn-spread-toggle ${spreadOpen ? 'active' : ''}">
+          📅 Auf Tage verteilen
+        </button>
       </div>
-      <div id="spreadHint" style="font-size:12px;color:var(--accent-sky);margin:-6px 0 10px;"></div>
+
+      <div id="spreadRangeBox" class="spread-range-box ${spreadOpen ? '' : 'hidden'}">
+        <div class="field" style="margin-bottom:8px;">
+          <label for="expEndDate">Verteilen bis (inklusive)</label>
+          <input id="expEndDate" type="date" value="${currentEndDate}" />
+        </div>
+        <div id="spreadHint" style="font-size:12px;color:var(--accent-sky);margin-bottom:8px;"></div>
+      </div>
 
       <div class="toggle-row">
         <div>
@@ -1369,8 +1379,7 @@ async function openExpenseModal(existing = null) {
       </div>
 
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
-        ${isEdit ? `<button type="button" id="deleteExpBtn" class="btn btn-danger btn-sm">${existing?.spreadGroupId ? 'Nur diesen Tag' : 'Löschen'}</button>` : ''}
-        ${isEdit && existing?.spreadGroupId ? `<button type="button" id="deleteGroupBtn" class="btn btn-danger btn-sm">Alle ${existing.spreadDays} Tage</button>` : ''}
+        ${isEdit ? `<button type="button" id="deleteExpBtn" class="btn btn-danger btn-sm">${groupInfo ? `Alle ${groupInfo.count} Tage löschen` : 'Löschen'}</button>` : ''}
         <button type="submit" id="saveExpSubmitBtn" class="btn btn-primary" style="flex:1;">${isEdit ? 'Änderungen speichern' : 'Ausgabe speichern'}</button>
       </div>
     </form>
@@ -1380,7 +1389,10 @@ async function openExpenseModal(existing = null) {
   const currencyEl = modalSheet.querySelector('#expCurrency');
   const dateEl = modalSheet.querySelector('#expDate');
   const endDateEl = modalSheet.querySelector('#expEndDate');
+  const spreadRangeBox = modalSheet.querySelector('#spreadRangeBox');
+  const toggleSpreadBtn = modalSheet.querySelector('#toggleSpreadBtn');
   const spreadHint = modalSheet.querySelector('#spreadHint');
+  const dateLabel = modalSheet.querySelector('label[for="expDate"]');
   const titleEl = modalSheet.querySelector('#expTitle');
   const acList = modalSheet.querySelector('#autocompleteList');
   const fxText = modalSheet.querySelector('#fxText');
@@ -1397,17 +1409,35 @@ async function openExpenseModal(existing = null) {
       const inv = currentRateToEur > 0 ? (1 / currentRateToEur) : 0;
       fxText.textContent = `≈ ${formatMoney(eur, 'EUR')} · 1 € = ${inv.toFixed(2)} ${currencyEl.value} (${formatDateDE(currentRateDate, { short: true })}${manualOverride ? ' · manuell' : ''})`;
     }
-    if (endDateEl) {
+    if (spreadOpen) {
       const s = dateEl.value;
       const e = endDateEl.value;
       if (s && e && e > s && val > 0) {
         const dCount = daysBetweenInclusive(s, e);
-        spreadHint.textContent = `Erstellt ${dCount} Tageseinträge à ${formatMoney(eur / dCount, 'EUR')}`;
+        spreadHint.textContent = `→ ${dCount} Einträge in der Übersicht à ${formatMoney(eur / dCount, 'EUR')}/Tag`;
+      } else if (s && e && e < s) {
+        spreadHint.textContent = 'Bitte ein Enddatum ab dem Startdatum wählen.';
       } else {
-        spreadHint.textContent = '';
+        spreadHint.textContent = 'Wähle ein zweites Datum, um die Summe auf mehrere Tage aufzuteilen.';
       }
+    } else {
+      spreadHint.textContent = '';
     }
   };
+
+  toggleSpreadBtn.addEventListener('click', () => {
+    spreadOpen = !spreadOpen;
+    toggleSpreadBtn.classList.toggle('active', spreadOpen);
+    spreadRangeBox.classList.toggle('hidden', !spreadOpen);
+    dateLabel.textContent = spreadOpen ? 'Startdatum' : 'Datum';
+    if (spreadOpen && (!endDateEl.value || endDateEl.value <= dateEl.value)) {
+      endDateEl.value = addDaysISO(dateEl.value || todayISO(), 1);
+    }
+    if (!spreadOpen) {
+      endDateEl.value = '';
+    }
+    updateFxPreview();
+  });
 
   const refreshRate = async (force = false) => {
     const cur = currencyEl.value;
@@ -1422,7 +1452,7 @@ async function openExpenseModal(existing = null) {
       updateFxPreview();
       return;
     }
-    if (isEdit && !force && cur === existing.currency && dt === existing.date) {
+    if (isEdit && !force && cur === existing.currency && dt === currentDate) {
       currentRateToEur = existing.exchangeRateToEur;
       currentRateDate = existing.rateDate || dt;
       updateFxPreview();
@@ -1460,8 +1490,15 @@ async function openExpenseModal(existing = null) {
 
   amountEl.addEventListener('input', updateFxPreview);
   currencyEl.addEventListener('change', () => { manualOverride = false; refreshRate(true); });
-  dateEl.addEventListener('change', () => { manualOverride = false; refreshRate(true); updateFxPreview(); });
-  endDateEl?.addEventListener('change', updateFxPreview);
+  dateEl.addEventListener('change', () => {
+    if (spreadOpen && endDateEl.value && endDateEl.value < dateEl.value) {
+      endDateEl.value = dateEl.value;
+    }
+    manualOverride = false;
+    refreshRate(true);
+    updateFxPreview();
+  });
+  endDateEl.addEventListener('change', updateFxPreview);
 
   modalSheet.querySelector('#fxOverrideToggle').addEventListener('click', () => {
     fxOverrideRow.classList.toggle('hidden');
@@ -1515,16 +1552,17 @@ async function openExpenseModal(existing = null) {
 
   if (isEdit) {
     modalSheet.querySelector('#deleteExpBtn').addEventListener('click', async () => {
-      if (!confirm('Diesen Eintrag wirklich löschen?')) return;
-      await deleteExpense(trip.id, existing.id);
-      closeModal();
-      showToast('Ausgabe gelöscht');
-    });
-    modalSheet.querySelector('#deleteGroupBtn')?.addEventListener('click', async () => {
-      if (!confirm(`Alle ${existing.spreadDays} verknüpften Tageseinträge löschen?`)) return;
-      const cnt = await deleteSpreadGroup(trip.id, existing.spreadGroupId);
-      closeModal();
-      showToast(`${cnt} Tageseinträge gelöscht`);
+      if (groupInfo) {
+        if (!confirm(`Gesamten Haupteintrag (alle ${groupInfo.count} Tageseinträge) löschen?`)) return;
+        const cnt = await deleteSpreadGroup(trip.id, groupInfo.spreadGroupId);
+        closeModal();
+        showToast(`${cnt} Tageseinträge gelöscht`);
+      } else {
+        if (!confirm('Diesen Eintrag wirklich löschen?')) return;
+        await deleteExpense(trip.id, existing.id);
+        closeModal();
+        showToast('Ausgabe gelöscht');
+      }
     });
   }
 
@@ -1542,7 +1580,7 @@ async function openExpenseModal(existing = null) {
     try {
       const cCode = countryEl.value;
       const dateVal = dateEl.value || todayISO();
-      const endDateVal = endDateEl && endDateEl.value && endDateEl.value >= dateVal ? endDateEl.value : dateVal;
+      const endDateVal = spreadOpen && endDateEl.value && endDateEl.value >= dateVal ? endDateEl.value : dateVal;
       const res = await saveExpense(trip.id, {
         ...(existing || {}),
         title: titleEl.value.trim(),
@@ -1562,7 +1600,7 @@ async function openExpenseModal(existing = null) {
         note: modalSheet.querySelector('#expNote').value.trim()
       });
       closeModal();
-      showToast(isEdit ? 'Ausgabe aktualisiert' : (res.createdCount > 1 ? `${res.createdCount} Tageseinträge erstellt` : 'Ausgabe gespeichert'));
+      showToast(res.createdCount > 1 ? `Auf ${res.createdCount} Tage verteilt` : (isEdit ? 'Ausgabe aktualisiert' : 'Ausgabe gespeichert'));
     } catch (err) {
       console.error(err);
       showToast('Fehler beim Speichern');
