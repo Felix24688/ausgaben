@@ -52,6 +52,94 @@ db = initializeFirestore(app, {
 export { db };
 
 const SNAPSHOT_CACHE_KEY = 'wb_ausgaben_snapshot_v1';
+const OFFLINE_QUEUE_KEY = 'wb_ausgaben_offline_queue_v1';
+
+function loadOfflineQueue() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(OFFLINE_QUEUE_KEY) || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveOfflineQueue(queue) {
+  try {
+    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+  } catch { /* ignore quota */ }
+  state.pendingQueueCount = queue.length;
+  state.hasPendingWrites = queue.length > 0;
+}
+
+function isNetworkLikeError(err) {
+  if (!navigator.onLine) return true;
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code.includes('unavailable') ||
+    code.includes('deadline-exceeded') ||
+    code.includes('network') ||
+    msg.includes('offline') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('network')
+  );
+}
+
+function mergeExpensesWithQueue(serverItems, tripId) {
+  const queue = loadOfflineQueue().filter(op => op.tripId === tripId);
+  if (!queue.length) return serverItems;
+  const map = new Map(serverItems.map(item => [item.id, item]));
+  for (const op of queue) {
+    if (op.type === 'setExpense' && op.docId && op.data) {
+      map.set(op.docId, { id: op.docId, ...op.data, _offlinePending: true });
+    } else if (op.type === 'deleteExpense' && op.docId) {
+      map.delete(op.docId);
+    }
+  }
+  const merged = [...map.values()];
+  merged.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || 0) - (a.createdAt || 0));
+  return merged;
+}
+
+function applyOpsLocally(tripId, ops) {
+  const active = getActiveTrip();
+  if (active && active.id === tripId) {
+    const map = new Map(state.expenses.map(e => [e.id, e]));
+    for (const op of ops) {
+      if (op.type === 'setExpense' && op.docId && op.data) {
+        map.set(op.docId, { id: op.docId, ...op.data, _offlinePending: true });
+      } else if (op.type === 'deleteExpense' && op.docId) {
+        map.delete(op.docId);
+      }
+    }
+    const next = [...map.values()];
+    next.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || 0) - (a.createdAt || 0));
+    state.expenses = next;
+  }
+  for (const op of ops) {
+    if (op.type === 'updateTrip' && op.patch) {
+      state.trips = state.trips.map(t => t.id === tripId ? { ...t, ...op.patch } : t);
+    }
+  }
+  saveLocalSnapshot();
+}
+
+function enqueueOfflineOps(tripId, ops) {
+  const queue = loadOfflineQueue();
+  const stamped = ops.map(op => ({
+    qid: generateId('q'),
+    tripId,
+    type: op.type,
+    docId: op.docId || '',
+    data: op.data || null,
+    patch: op.patch || null,
+    queuedAt: Date.now()
+  }));
+  const next = [...queue, ...stamped];
+  saveOfflineQueue(next);
+  applyOpsLocally(tripId, stamped);
+  emit();
+}
 
 function saveLocalSnapshot() {
   if (!state.user) return;
@@ -102,6 +190,7 @@ const listeners = new Set();
 let unsubTrips = null;
 let unsubExpenses = null;
 let unsubRecurring = null;
+let _flushingQueue = false;
 
 function loadPrefs() {
   try {
@@ -119,6 +208,7 @@ function savePrefs(patch) {
 }
 
 const initialPrefs = loadPrefs();
+const initialQueue = loadOfflineQueue();
 
 const DEFAULT_HERO_WIDGETS = [
   'today',
@@ -127,7 +217,9 @@ const DEFAULT_HERO_WIDGETS = [
   'total',
   'avgDaily',
   'preTrip',
-  'surplus'
+  'surplus',
+  'countryTimeline',
+  'tripNotes'
 ];
 
 const DEFAULT_STATS_WIDGETS = [
@@ -152,7 +244,8 @@ export const state = {
   recurring: [],
   isOnline: navigator.onLine,
   isSyncing: false,
-  hasPendingWrites: false,
+  hasPendingWrites: initialQueue.length > 0,
+  pendingQueueCount: initialQueue.length,
   lastSyncAt: Number(localStorage.getItem(LAST_SYNC_KEY) || 0) || null,
   syncError: null,
   prefs: {
@@ -214,6 +307,80 @@ window.addEventListener('offline', () => {
   emit();
 });
 
+export async function flushOfflineQueue() {
+  if (!state.user || !navigator.onLine || _flushingQueue) return 0;
+  let queue = loadOfflineQueue();
+  if (!queue.length) {
+    state.pendingQueueCount = 0;
+    state.hasPendingWrites = false;
+    return 0;
+  }
+  _flushingQueue = true;
+  let syncedCount = 0;
+  try {
+    while (queue.length > 0 && navigator.onLine) {
+      const next = queue[0];
+      // Batch consecutive expense ops for the same trip (max 15 ops per batch)
+      if (next.type === 'setExpense' || next.type === 'deleteExpense') {
+        const batchOps = [];
+        let idx = 0;
+        while (
+          idx < queue.length &&
+          batchOps.length < 15 &&
+          queue[idx].tripId === next.tripId &&
+          (queue[idx].type === 'setExpense' || queue[idx].type === 'deleteExpense')
+        ) {
+          batchOps.push(queue[idx]);
+          idx++;
+        }
+        try {
+          const batch = writeBatch(db);
+          for (const op of batchOps) {
+            const ref = doc(db, 'trips', op.tripId, 'expenses', op.docId);
+            if (op.type === 'deleteExpense') batch.delete(ref);
+            else batch.set(ref, op.data);
+          }
+          await batch.commit();
+          queue = queue.slice(batchOps.length);
+          saveOfflineQueue(queue);
+          syncedCount += batchOps.length;
+        } catch (err) {
+          if (isNetworkLikeError(err)) {
+            break;
+          }
+          // Non-network error: try single op fallback so one bad op doesn't block the queue
+          console.error('Offline queue batch error:', err);
+          queue = queue.slice(1);
+          saveOfflineQueue(queue);
+          state.syncError = err?.code || 'Sync-Fehler bei einem Eintrag';
+        }
+      } else if (next.type === 'updateTrip') {
+        try {
+          await updateDoc(doc(db, 'trips', next.tripId), { ...next.patch, updatedAt: Date.now() });
+          queue = queue.slice(1);
+          saveOfflineQueue(queue);
+          syncedCount += 1;
+        } catch (err) {
+          if (isNetworkLikeError(err)) break;
+          console.error('Offline queue updateTrip error:', err);
+          queue = queue.slice(1);
+          saveOfflineQueue(queue);
+        }
+      } else {
+        queue = queue.slice(1);
+        saveOfflineQueue(queue);
+      }
+    }
+    if (syncedCount > 0) {
+      markSynced();
+    }
+    return syncedCount;
+  } finally {
+    _flushingQueue = false;
+    emit();
+  }
+}
+
 export async function manualSync({ silent = false } = {}) {
   if (!state.user) return;
   if (!navigator.onLine) {
@@ -228,13 +395,16 @@ export async function manualSync({ silent = false } = {}) {
   emit();
   try {
     await enableNetwork(db);
+    await flushOfflineQueue();
     await waitForPendingWrites(db);
     const active = getActiveTrip();
     if (active && state.prefs.lastCurrency && state.prefs.lastCurrency !== 'EUR') {
       await getExchangeRateToEur(state.prefs.lastCurrency, todayISO());
     }
-    state.hasPendingWrites = false;
-    markSynced();
+    const remaining = loadOfflineQueue().length;
+    state.pendingQueueCount = remaining;
+    state.hasPendingWrites = remaining > 0;
+    if (remaining === 0) markSynced();
   } catch (err) {
     console.warn('Sync warning:', err);
     if (!silent) state.syncError = 'Sync fehlgeschlagen';
@@ -251,14 +421,18 @@ export function initAuth() {
     state.authReady = true;
     state.user = user;
     if (user) {
-      // User-Profil speichern/aktualisieren (non-blocking)
-      setDoc(doc(db, 'users', user.uid), {
-        displayName: user.displayName || '',
-        email: user.email || '',
-        photoURL: user.photoURL || '',
-        updatedAt: Date.now()
-      }, { merge: true }).catch(() => {});
+      if (navigator.onLine) {
+        setDoc(doc(db, 'users', user.uid), {
+          displayName: user.displayName || '',
+          email: user.email || '',
+          photoURL: user.photoURL || '',
+          updatedAt: Date.now()
+        }, { merge: true }).catch(() => {});
+      }
       listenTrips(user.uid);
+      if (navigator.onLine && loadOfflineQueue().length > 0) {
+        flushOfflineQueue().catch(() => {});
+      }
     } else {
       cleanupListeners();
       state.trips = [];
@@ -311,13 +485,15 @@ function listenTrips(uid) {
   if (cached && cached.trips.length && !state.trips.length) {
     state.trips = cached.trips;
     state.activeTripId = cached.activeTripId || cached.trips[0].id;
-    state.expenses = Array.isArray(cached.expenses) ? cached.expenses : [];
+    state.expenses = mergeExpensesWithQueue(Array.isArray(cached.expenses) ? cached.expenses : [], state.activeTripId);
     state.recurring = Array.isArray(cached.recurring) ? cached.recurring : [];
     emit();
   }
   const q = query(collection(db, 'trips'), where('memberIds', 'array-contains', uid));
   unsubTrips = onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
-    state.hasPendingWrites = snap.metadata.hasPendingWrites;
+    const qLen = loadOfflineQueue().length;
+    state.pendingQueueCount = qLen;
+    state.hasPendingWrites = snap.metadata.hasPendingWrites || qLen > 0;
     if (!snap.metadata.fromCache) {
       markSynced();
     }
@@ -356,11 +532,12 @@ function listenActiveTripData(tripId) {
     collection(db, 'trips', tripId, 'expenses'),
     { includeMetadataChanges: true },
     (snap) => {
-      state.hasPendingWrites = snap.metadata.hasPendingWrites;
+      const qLen = loadOfflineQueue().length;
+      state.pendingQueueCount = qLen;
+      state.hasPendingWrites = snap.metadata.hasPendingWrites || qLen > 0;
       if (!snap.metadata.fromCache) markSynced();
-      const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      items.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || 0) - (a.createdAt || 0));
-      state.expenses = items;
+      const serverItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      state.expenses = mergeExpensesWithQueue(serverItems, tripId);
       saveLocalSnapshot();
       emit();
     },
@@ -442,7 +619,20 @@ export async function createTrip({ name, description = '', startDate, endDate = 
 export async function updateTrip(tripId, patch) {
   if (!state.user) return;
   const data = { ...patch, updatedAt: Date.now() };
-  await updateDoc(doc(db, 'trips', tripId), data);
+  if (!navigator.onLine) {
+    enqueueOfflineOps(tripId, [{ type: 'updateTrip', patch }]);
+    return { queuedOffline: true };
+  }
+  try {
+    await updateDoc(doc(db, 'trips', tripId), data);
+    return { queuedOffline: false };
+  } catch (err) {
+    if (isNetworkLikeError(err)) {
+      enqueueOfflineOps(tripId, [{ type: 'updateTrip', patch }]);
+      return { queuedOffline: true };
+    }
+    throw err;
+  }
 }
 
 export async function regenerateInviteCode(trip) {
@@ -523,15 +713,34 @@ export function getSpreadGroupRange(spreadGroupId) {
   };
 }
 
-// ---------- Expense CRUD ----------
-async function commitOpsInChunks(ops, chunkSize = 8) {
+// ---------- Expense CRUD (mit echter Offline-Warteschlange!) ----------
+async function commitExpenseOpsOnline(tripId, ops, chunkSize = 15) {
   for (let i = 0; i < ops.length; i += chunkSize) {
     const batch = writeBatch(db);
     for (const op of ops.slice(i, i + chunkSize)) {
-      if (op.type === 'delete') batch.delete(op.ref);
-      else batch.set(op.ref, op.data);
+      const ref = doc(db, 'trips', tripId, 'expenses', op.docId);
+      if (op.type === 'deleteExpense') batch.delete(ref);
+      else batch.set(ref, op.data);
     }
     await batch.commit();
+  }
+}
+
+async function executeExpenseOps(tripId, ops) {
+  if (!ops.length) return { queuedOffline: false };
+  if (!navigator.onLine) {
+    enqueueOfflineOps(tripId, ops);
+    return { queuedOffline: true };
+  }
+  try {
+    await commitExpenseOpsOnline(tripId, ops, 15);
+    return { queuedOffline: false };
+  } catch (err) {
+    if (isNetworkLikeError(err)) {
+      enqueueOfflineOps(tripId, ops);
+      return { queuedOffline: true };
+    }
+    throw err;
   }
 }
 
@@ -593,7 +802,6 @@ export async function saveExpense(tripId, expenseInput) {
 
   // Fall 1: Auf mehrere Tage verteilen (neu ODER bestehenden Eintrag nachträglich verteilen/ändern)
   if (dayList.length > 1) {
-    // Frische Gruppen-ID, damit keine delete+set-Kollision auf derselben Doc-ID entsteht
     const spreadGroupId = generateId('grp');
     const n = dayList.length;
     const baseDailyAmt = Math.floor((totalAmount / n) * 100) / 100;
@@ -604,10 +812,10 @@ export async function saveExpense(tripId, expenseInput) {
     const deleteOps = [];
     if (oldGroupId) {
       for (const old of state.expenses.filter(e => e.spreadGroupId === oldGroupId)) {
-        deleteOps.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', old.id) });
+        deleteOps.push({ type: 'deleteExpense', docId: old.id });
       }
     } else if (expenseInput.id) {
-      deleteOps.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', expenseInput.id) });
+      deleteOps.push({ type: 'deleteExpense', docId: expenseInput.id });
     }
 
     const createOps = [];
@@ -631,36 +839,30 @@ export async function saveExpense(tripId, expenseInput) {
         spreadDayIndex: i + 1,
         createdAt: safeCreatedAt + i
       };
-      createOps.push({ type: 'set', ref: doc(db, 'trips', tripId, 'expenses', id), data: payload });
+      createOps.push({ type: 'setExpense', docId: id, data: payload });
       if (!firstCreated) firstCreated = { id, ...payload };
     }
-    // Erst neue Tageseinträge schreiben, dann alte entfernen (sicher gegen Datenverlust!)
-    await commitOpsInChunks(createOps, 8);
-    if (deleteOps.length) {
-      await commitOpsInChunks(deleteOps, 8);
-    }
-    return { ...firstCreated, createdCount: n, wasSpread: true };
+    const { queuedOffline } = await executeExpenseOps(tripId, [...createOps, ...deleteOps]);
+    return { ...firstCreated, createdCount: n, wasSpread: true, queuedOffline };
   }
 
   // Fall 2: Einzelner Tag (falls vorher verteilt war, alte Gruppe sauber auflösen!)
   if (oldGroupId) {
-    const batch = writeBatch(db);
-    for (const old of state.expenses.filter(e => e.spreadGroupId === oldGroupId)) {
-      batch.delete(doc(db, 'trips', tripId, 'expenses', old.id));
-    }
     const id = generateId('exp');
     const payload = {
       ...baseMeta,
       amount: totalAmount,
-      amountEur: Number(totalEur.toFixed(2)),
+      amountEur: safeTotalEur,
       date,
       endDate: date,
       spreadDays: 1,
-      createdAt: expenseInput.createdAt || now
+      createdAt: safeCreatedAt
     };
-    batch.set(doc(db, 'trips', tripId, 'expenses', id), payload);
-    await batch.commit();
-    return { id, ...payload, createdCount: 1, wasSpread: false };
+    const deleteOps = state.expenses
+      .filter(e => e.spreadGroupId === oldGroupId)
+      .map(old => ({ type: 'deleteExpense', docId: old.id }));
+    const { queuedOffline } = await executeExpenseOps(tripId, [{ type: 'setExpense', docId: id, data: payload }, ...deleteOps]);
+    return { id, ...payload, createdCount: 1, wasSpread: false, queuedOffline };
   }
 
   // Normaler einzelner Eintrag
@@ -668,48 +870,39 @@ export async function saveExpense(tripId, expenseInput) {
   const payload = {
     ...baseMeta,
     amount: totalAmount,
-    amountEur: Number(totalEur.toFixed(2)),
+    amountEur: safeTotalEur,
     date,
     endDate: date,
     spreadDays: 1,
-    createdAt: expenseInput.createdAt || now
+    createdAt: safeCreatedAt
   };
-  await setDoc(doc(db, 'trips', tripId, 'expenses', id), payload);
-  return { id, ...payload, createdCount: 1, wasSpread: false };
+  const { queuedOffline } = await executeExpenseOps(tripId, [{ type: 'setExpense', docId: id, data: payload }]);
+  return { id, ...payload, createdCount: 1, wasSpread: false, queuedOffline };
 }
 
 export async function deleteExpense(tripId, expenseId) {
-  if (!state.user || !tripId || !expenseId) return;
-  await deleteDoc(doc(db, 'trips', tripId, 'expenses', expenseId));
+  if (!state.user || !tripId || !expenseId) return { queuedOffline: false };
+  return executeExpenseOps(tripId, [{ type: 'deleteExpense', docId: expenseId }]);
 }
 
 export async function deleteSpreadGroup(tripId, spreadGroupId) {
-  if (!state.user || !tripId || !spreadGroupId) return 0;
+  if (!state.user || !tripId || !spreadGroupId) return { count: 0, queuedOffline: false };
   const targets = state.expenses.filter(e => e.spreadGroupId === spreadGroupId);
-  if (!targets.length) return 0;
-  const batch = writeBatch(db);
-  for (const e of targets) {
-    batch.delete(doc(db, 'trips', tripId, 'expenses', e.id));
-  }
-  await batch.commit();
-  return targets.length;
+  if (!targets.length) return { count: 0, queuedOffline: false };
+  const ops = targets.map(e => ({ type: 'deleteExpense', docId: e.id }));
+  const { queuedOffline } = await executeExpenseOps(tripId, ops);
+  return { count: targets.length, queuedOffline };
 }
 
 export async function importExpensesBatch(tripId, expensesList) {
   if (!state.user || !tripId || !expensesList.length) return 0;
-  let count = 0;
-  for (let i = 0; i < expensesList.length; i += 400) {
-    const chunk = expensesList.slice(i, i + 400);
-    const batch = writeBatch(db);
-    for (const item of chunk) {
-      const id = item.id || generateId('exp');
-      const { id: _ignore, ...data } = item;
-      batch.set(doc(db, 'trips', tripId, 'expenses', id), data);
-      count++;
-    }
-    await batch.commit();
-  }
-  return count;
+  const ops = expensesList.map(item => {
+    const id = item.id || generateId('exp');
+    const { id: _ignore, ...data } = item;
+    return { type: 'setExpense', docId: id, data };
+  });
+  await executeExpenseOps(tripId, ops);
+  return ops.length;
 }
 
 // ---------- Recurring Rules ----------

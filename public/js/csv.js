@@ -1,7 +1,8 @@
-// Gemini-freundlicher CSV-Export (UTF-8, klare ISO-Spalten, Komma-getrennt) & Backup-Import
+// Gemini-freundlicher CSV-Export (UTF-8, klare ISO-Spalten, Komma-getrennt)
+// & Backup-Import inkl. automatischer TravelSpend-CSV-Erkennung
 
-import { getCountryName } from './constants.js';
-import { daysBetweenInclusive, generateId, todayISO } from './utils.js';
+import { COUNTRY_TO_CURRENCY, getCountryName } from './constants.js';
+import { addDaysISO, daysBetweenInclusive, generateId, getDateRangeList, todayISO } from './utils.js';
 
 export const CSV_HEADERS = [
   'date',
@@ -63,7 +64,6 @@ export function buildTripCsv(trip, expenses) {
     ];
     rows.push(cells.map(escapeCsvCell).join(','));
   }
-  // UTF-8 BOM für korrekte Umlaute in Excel & kompatibel mit Gemini/Python/Sheets
   return '\uFEFF' + rows.join('\n');
 }
 
@@ -121,7 +121,7 @@ export function parseCsvText(rawText) {
   if (row.some(c => c.trim() !== '')) rows.push(row);
   if (rows.length < 2) return [];
 
-  const headers = rows[0].map(h => h.trim().toLowerCase());
+  const headers = rows[0].map(h => h.trim().toLowerCase().replace(/\s+/g, '_'));
   return rows.slice(1)
     .filter(r => r.some(c => c.trim() !== ''))
     .map(r => {
@@ -133,9 +133,14 @@ export function parseCsvText(rawText) {
 
 function parseNum(s, fallback = 0) {
   if (s === undefined || s === null || s === '') return fallback;
-  let cleaned = String(s).trim().replace(/\s/g, '');
+  let cleaned = String(s).trim().replace(/[^0-9,.-]/g, '');
+  if (!cleaned) return fallback;
   if (cleaned.includes(',') && cleaned.includes('.')) {
-    cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
   } else if (cleaned.includes(',')) {
     cleaned = cleaned.replace(',', '.');
   }
@@ -143,54 +148,239 @@ function parseNum(s, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+export function normalizeImportDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return todayISO();
+  // YYYY-MM-DD or YYYY-MM-DDTHH:mm... or YYYY/MM/DD
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (m) {
+    return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  }
+  // DD.MM.YYYY or DD/MM/YYYY
+  m = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    // Falls MM/DD/YYYY (US-Format mit Monat <= 12 und Tag > 12)
+    const [day, month] = b > 12 ? [b, a] : [a, b];
+    return `${m[3]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+  return todayISO();
+}
+
+// TravelSpend (EN & DE) Kategorien-Mapping auf unsere Standard-Kategorien
+const TRAVELSPEND_CATEGORY_MAP = {
+  'food': 'restaurants',
+  'food & drinks': 'restaurants',
+  'restaurant': 'restaurants',
+  'restaurants': 'restaurants',
+  'essen': 'restaurants',
+  'essen & trinken': 'restaurants',
+  'drinks': 'getraenke',
+  'coffee': 'getraenke',
+  'getränke': 'getraenke',
+  'groceries': 'einkaeufe',
+  'supermarket': 'einkaeufe',
+  'einkäufe': 'einkaeufe',
+  'lebensmittel': 'einkaeufe',
+  'accommodation': 'unterkuenfte',
+  'accommodations': 'unterkuenfte',
+  'lodging': 'unterkuenfte',
+  'hotel': 'unterkuenfte',
+  'unterkunft': 'unterkuenfte',
+  'unterkünfte': 'unterkuenfte',
+  'transport': 'transport',
+  'transportation': 'transport',
+  'transit': 'transport',
+  'flights': 'fluege',
+  'flight': 'fluege',
+  'flüge': 'fluege',
+  'flug': 'fluege',
+  'activities': 'aktivitaeten',
+  'activity': 'aktivitaeten',
+  'aktivitäten': 'aktivitaeten',
+  'sightseeing': 'sehenswuerdigkeiten',
+  'sehenswürdigkeiten': 'sehenswuerdigkeiten',
+  'entertainment': 'unterhaltung',
+  'unterhaltung': 'unterhaltung',
+  'shopping': 'shopping',
+  'fees': 'gebuehren',
+  'fees & charges': 'gebuehren',
+  'gebühren': 'gebuehren',
+  'exchange': 'wechselgebuehren',
+  'exchange fees': 'wechselgebuehren',
+  'wechselgebühren': 'wechselgebuehren',
+  'laundry': 'waesche',
+  'wäsche': 'waesche',
+  'internet': 'internet',
+  'phone': 'internet',
+  'sim': 'internet',
+  'mobile': 'internet',
+  'internet & mobilfunk': 'internet',
+  'general': 'andere',
+  'other': 'andere',
+  'others': 'andere',
+  'sonstiges': 'andere',
+  'andere': 'andere',
+  'andere ausgaben': 'andere'
+};
+
+// Reverse-Lookup: Deutscher oder Englischer Ländername -> ISO-2 Code
+const COUNTRY_NAME_TO_CODE = (() => {
+  const map = new Map();
+  let enNames = null;
+  try { enNames = new Intl.DisplayNames(['en'], { type: 'region' }); } catch { /* ignore */ }
+  for (const code of Object.keys(COUNTRY_TO_CURRENCY)) {
+    map.set(code.toLowerCase(), code);
+    const de = getCountryName(code);
+    if (de) map.set(de.toLowerCase(), code);
+    if (enNames) {
+      try {
+        const en = enNames.of(code);
+        if (en) map.set(en.toLowerCase(), code);
+      } catch { /* ignore */ }
+    }
+  }
+  return map;
+})();
+
+function resolveCountry(rawCode, rawName) {
+  const c = String(rawCode || '').trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(c)) {
+    return { countryCode: c, countryName: rawName || getCountryName(c) };
+  }
+  const n = String(rawName || '').trim();
+  if (n) {
+    const matched = COUNTRY_NAME_TO_CODE.get(n.toLowerCase());
+    if (matched) return { countryCode: matched, countryName: getCountryName(matched) };
+  }
+  return { countryCode: '', countryName: n.slice(0, 80) };
+}
+
 export function mapCsvRowsToExpenses(rows, trip, currentUser) {
   const catById = new Map((trip.categories || []).map(c => [c.id.toLowerCase(), c]));
   const catByName = new Map((trip.categories || []).map(c => [c.name.toLowerCase(), c]));
   const imported = [];
+  const baseNow = Date.now();
 
-  for (const r of rows) {
-    const date = r.date || r.datum || todayISO();
-    const endDate = r.end_date || r.enddatum || date;
-    const title = r.title || r.titel || r.beschreibung || 'Importierte Ausgabe';
-    const amount = parseNum(r.amount_original || r.betrag || r.amount, 0);
-    const amountEur = parseNum(r.amount_eur || r.betrag_eur || amount, amount);
-    if (amount <= 0 && amountEur <= 0) continue;
+  for (let idx = 0; idx < rows.length; idx++) {
+    const r = rows[idx];
+    const date = normalizeImportDate(r.date || r.datum || r.start_date || r.startdate);
 
-    const currency = (r.currency || r.waehrung || 'EUR').toUpperCase().slice(0, 3);
-    const rate = parseNum(r.exchange_rate_to_eur || r.kurs, amount > 0 ? amountEur / amount : 1);
+    const rawEnd = r.end_date || r.enddate || '';
+    const spreadDaysCol = Math.max(1, Math.min(365, Math.floor(parseNum(r.spread_days || r.days || 1, 1))));
+    let endDate = rawEnd ? normalizeImportDate(rawEnd) : date;
+    if (endDate <= date && spreadDaysCol > 1) {
+      endDate = addDaysISO(date, spreadDaysCol - 1);
+    }
+
+    const title = (
+      r.title || r.titel || r.description || r.beschreibung || r.name || r.category || r.kategorie || 'Importierte Ausgabe'
+    ).trim().slice(0, 140);
+
+    const rawAmt = parseNum(
+      r.amount_original || r.amount || r.betrag || r.price || r.cost || r.value,
+      0
+    );
+    const rawEur = parseNum(
+      r.amount_eur || r.amountinhomecurrency || r.amount_in_home_currency || r.home_amount || r.homeamount || r.converted_amount || r.convertedamount || r.eur || r.betrag_eur,
+      0
+    );
+
+    const totalAmount = Math.abs(rawAmt) > 0 ? Math.abs(rawAmt) : Math.abs(rawEur);
+    const totalEur = Math.abs(rawEur) > 0 ? Math.abs(rawEur) : totalAmount;
+    if (!(totalAmount > 0) && !(totalEur > 0)) continue;
+
+    const rawCur = (r.currency || r.waehrung || r.currency_code || r.currencycode || 'EUR').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 3);
+    const currency = /^[A-Z]{3}$/.test(rawCur) ? rawCur : 'EUR';
+    const rate = parseNum(r.exchange_rate_to_eur || r.exchange_rate || r.exchangerate || r.kurs, totalAmount > 0 ? totalEur / totalAmount : 1);
+    const safeRate = rate > 0 ? rate : 1;
 
     const catKeyId = (r.category_id || '').toLowerCase();
-    const catKeyName = (r.category || r.kategorie || '').toLowerCase();
-    const matchedCat = catById.get(catKeyId) || catByName.get(catKeyName);
+    const catKeyName = (r.category || r.kategorie || r.category_name || '').toLowerCase().trim();
+    const mappedStdId = TRAVELSPEND_CATEGORY_MAP[catKeyName];
+    const matchedCat = catById.get(catKeyId) || catByName.get(catKeyName) || (mappedStdId ? catById.get(mappedStdId) : null);
     const categoryId = matchedCat ? matchedCat.id : 'andere';
 
-    const countryCode = (r.country_code || r.land_code || '').toUpperCase().slice(0, 2);
-    const countryName = r.country_name || r.land || (countryCode ? getCountryName(countryCode) : '');
-    const isPreTrip = String(r.is_pre_trip || r.vorab || '').toLowerCase() === 'true' || String(r.is_pre_trip || '') === '1';
+    const { countryCode, countryName } = resolveCountry(
+      r.country_code || r.countrycode || r.land_code,
+      r.country_name || r.country || r.land
+    );
 
-    imported.push({
-      id: r.id || generateId('exp'),
-      title: title.slice(0, 140),
-      amount: amount > 0 ? amount : amountEur,
-      currency,
-      amountEur: amountEur > 0 ? amountEur : amount * rate,
-      exchangeRateToEur: rate > 0 ? rate : 1,
-      rateDate: r.rate_date || date,
-      rateManualOverride: String(r.rate_manual_override || '').toLowerCase() === 'true',
-      categoryId,
-      countryCode,
-      countryName,
-      date,
-      endDate: endDate >= date ? endDate : date,
-      spreadDays: daysBetweenInclusive(date, endDate >= date ? endDate : date),
-      isPreTrip,
-      paymentMethod: r.payment_method || r.zahlungsmittel || '',
-      note: (r.note || r.notiz || '').slice(0, 1000),
-      createdBy: currentUser?.uid || 'import',
-      createdByName: r.created_by_name || currentUser?.displayName || currentUser?.email || '',
-      createdAt: Date.now(),
-      updatedAt: Date.now()
-    });
+    const preRaw = String(r.is_pre_trip || r.pretrip || r.pre_trip || r.excludefrombudget || r.vorab || '').toLowerCase();
+    const isPreTrip = preRaw === 'true' || preRaw === '1' || preRaw === 'yes' || preRaw === 'ja';
+
+    const paymentMethod = String(r.payment_method || r.paymentmethod || r.payment || r.zahlungsmittel || '').slice(0, 60);
+    const note = String(r.note || r.notes || r.notiz || r.comment || '').slice(0, 1000);
+    const rateDate = r.rate_date ? normalizeImportDate(r.rate_date) : date;
+    const rateManualOverride = String(r.rate_manual_override || '').toLowerCase() === 'true';
+
+    // Falls TravelSpend-Eintrag über mehrere Tage verteilt war -> echte verknüpfte Tageseinträge erzeugen!
+    const dayList = endDate > date ? getDateRangeList(date, endDate) : [date];
+    if (dayList.length > 1) {
+      const spreadGroupId = generateId('grp');
+      const n = dayList.length;
+      const baseDailyAmt = Math.floor((totalAmount / n) * 100) / 100;
+      const baseDailyEur = Math.floor((totalEur / n) * 100) / 100;
+      const remAmt = Number((totalAmount - baseDailyAmt * n).toFixed(2));
+      const remEur = Number((totalEur - baseDailyEur * n).toFixed(2));
+      for (let i = 0; i < n; i++) {
+        const isLast = i === n - 1;
+        imported.push({
+          id: `${spreadGroupId}_d${String(i + 1).padStart(4, '0')}`,
+          title,
+          amount: Math.max(0.01, Number((baseDailyAmt + (isLast ? remAmt : 0)).toFixed(2))),
+          currency,
+          amountEur: Math.max(0.01, Number((baseDailyEur + (isLast ? remEur : 0)).toFixed(2))),
+          exchangeRateToEur: safeRate,
+          rateDate,
+          rateManualOverride,
+          categoryId,
+          countryCode,
+          countryName,
+          date: dayList[i],
+          endDate: dayList[i],
+          spreadDays: n,
+          spreadGroupId,
+          spreadTotalAmount: Number(totalAmount.toFixed(2)),
+          spreadTotalEur: Number(totalEur.toFixed(2)),
+          spreadDayIndex: i + 1,
+          isPreTrip,
+          paymentMethod,
+          note,
+          recurringId: '',
+          createdBy: currentUser?.uid || 'import',
+          createdByName: (r.created_by_name || currentUser?.displayName || currentUser?.email || '').slice(0, 100),
+          createdAt: baseNow + idx * 100 + i,
+          updatedAt: baseNow
+        });
+      }
+    } else {
+      imported.push({
+        id: r.id || generateId('exp'),
+        title,
+        amount: Math.max(0.01, Number(totalAmount.toFixed(2))),
+        currency,
+        amountEur: Math.max(0.01, Number(totalEur.toFixed(2))),
+        exchangeRateToEur: safeRate,
+        rateDate,
+        rateManualOverride,
+        categoryId,
+        countryCode,
+        countryName,
+        date,
+        endDate: date,
+        spreadDays: 1,
+        isPreTrip,
+        paymentMethod,
+        note,
+        recurringId: '',
+        createdBy: currentUser?.uid || 'import',
+        createdByName: (r.created_by_name || currentUser?.displayName || currentUser?.email || '').slice(0, 100),
+        createdAt: baseNow + idx,
+        updatedAt: baseNow
+      });
+    }
   }
 
   return imported;

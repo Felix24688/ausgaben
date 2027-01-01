@@ -257,6 +257,7 @@ function renderExpenseRowHtml(e, catMap, { showDate = false } = {}) {
           ${e.isPreTrip ? `<span class="tag tag-pre">Vorab</span>` : ''}
           ${splitLabel ? `<span class="tag tag-spread">${escapeHtml(splitLabel)}</span>` : ''}
           ${e.recurringId ? `<span class="tag tag-rec">↻</span>` : ''}
+          ${e._offlinePending ? `<span class="tag tag-offline">⏳ Offline</span>` : ''}
         </div>
       </div>
       <div class="exp-amounts">
@@ -280,15 +281,18 @@ function renderTopbar() {
   syncBtn.classList.remove('offline', 'pending', 'syncing');
 
   const timeStr = state.lastSyncAt ? formatTimeDE(state.lastSyncAt) : '';
+  const pending = state.pendingQueueCount || 0;
   if (state.isSyncing) {
     syncBtn.classList.add('syncing');
-    syncLabel.textContent = 'Sync…';
+    syncLabel.textContent = pending > 0 ? `Sync (${pending})…` : 'Sync…';
   } else if (!state.isOnline) {
     syncBtn.classList.add('offline');
-    syncLabel.textContent = timeStr ? `Offline · ${timeStr}` : 'Offline';
-  } else if (state.hasPendingWrites) {
+    syncLabel.textContent = pending > 0
+      ? `Offline · ${pending} offen`
+      : (timeStr ? `Offline · ${timeStr}` : 'Offline');
+  } else if (pending > 0 || state.hasPendingWrites) {
     syncBtn.classList.add('pending');
-    syncLabel.textContent = 'Lokal…';
+    syncLabel.textContent = pending > 0 ? `Lokal (${pending})` : 'Lokal…';
   } else {
     syncLabel.textContent = timeStr ? `Sync ${timeStr}` : 'Sync';
   }
@@ -451,6 +455,62 @@ function renderOverview() {
     }</div></div>`);
   }
 
+  // Chronologische Länder-Timeline mit Flaggen
+  let countryTimelineHtml = '';
+  if (w.has('countryTimeline')) {
+    const cMap = new Map();
+    for (const e of state.expenses) {
+      if (!e.countryCode) continue;
+      const code = e.countryCode.toUpperCase();
+      if (!cMap.has(code)) {
+        cMap.set(code, {
+          code,
+          name: e.countryName || getCountryName(code),
+          flag: countryCodeToFlag(code),
+          firstDate: e.date || '9999-12-31',
+          totalEur: 0,
+          count: 0
+        });
+      }
+      const item = cMap.get(code);
+      if (e.date && e.date < item.firstDate) item.firstDate = e.date;
+      item.totalEur += Number(e.amountEur) || 0;
+      item.count += 1;
+    }
+    const timeline = [...cMap.values()].sort((a, b) => a.firstDate.localeCompare(b.firstDate));
+    if (timeline.length) {
+      countryTimelineHtml = `
+        <div class="country-timeline" aria-label="Länder-Timeline">
+          ${timeline.map((c, idx) => `
+            <button type="button" class="country-pill ${ui.countryFilter === c.code ? 'active' : ''}" data-country-filter="${escapeHtml(c.code)}">
+              <span class="country-pill-flag">${c.flag}</span>
+              <span class="country-pill-name">${escapeHtml(c.name)}</span>
+              <span class="country-pill-sum">${escapeHtml(formatMoney(c.totalEur, 'EUR', 0))}</span>
+            </button>${idx < timeline.length - 1 ? '<span class="timeline-arrow">→</span>' : ''}
+          `).join('')}
+        </div>
+      `;
+    }
+  }
+
+  // Reise-Notizen Card
+  let tripNotesHtml = '';
+  if (w.has('tripNotes')) {
+    const hasNotes = Boolean((trip.description || '').trim());
+    tripNotesHtml = `
+      <div class="trip-notes-card">
+        <div class="trip-notes-head">
+          <span>📝 Reise-Notizen</span>
+          <button type="button" id="editTripNotesBtn" class="hero-customize-btn">${hasNotes ? '✏️ Bearbeiten' : '＋ Notiz'}</button>
+        </div>
+        ${hasNotes
+          ? `<div class="trip-notes-body">${escapeHtml(trip.description).replace(/\n/g, '<br>')}</div>`
+          : `<div class="trip-notes-empty">Noch keine Notizen – z. B. Route, Buchungsnummern oder Budget-Ziele festhalten.</div>`
+        }
+      </div>
+    `;
+  }
+
   // Filter expenses
   const today = todayISO();
   const q = ui.search.trim().toLowerCase();
@@ -460,6 +520,9 @@ function renderOverview() {
     } else if (ui.filter === 'ontrip' && e.isPreTrip) {
       return false;
     } else if (ui.filter === 'pretrip' && !e.isPreTrip) {
+      return false;
+    }
+    if (ui.countryFilter && (e.countryCode || '').toUpperCase() !== ui.countryFilter) {
       return false;
     }
     if (q) {
@@ -496,7 +559,7 @@ function renderOverview() {
       }).join('')
     : `<div class="card empty-state">
         <div class="empty-icon">🧾</div>
-        <div>${ui.search || ui.filter !== 'all' ? 'Keine passenden Einträge gefunden.' : 'Noch keine Ausgaben erfasst.'}</div>
+        <div>${ui.search || ui.filter !== 'all' || ui.countryFilter ? 'Keine passenden Einträge gefunden.' : 'Noch keine Ausgaben erfasst.'}</div>
         <div style="margin-top:10px;"><button type="button" class="btn btn-primary btn-sm" data-action="new-expense">＋ Erste Ausgabe eintragen</button></div>
       </div>`;
 
@@ -534,12 +597,16 @@ function renderOverview() {
       ${miniTiles.length ? `<div class="kpi-mini-grid">${miniTiles.join('')}</div>` : ''}
     </div>
 
+    ${countryTimelineHtml}
+    ${tripNotesHtml}
+
     <div class="toolbar">
       <div class="chip-row">
         <button type="button" class="chip ${ui.filter === 'all' ? 'active' : ''}" data-filter="all">Alle (${state.expenses.length})</button>
         <button type="button" class="chip ${ui.filter === 'today' ? 'active' : ''}" data-filter="today">Heute</button>
         <button type="button" class="chip ${ui.filter === 'ontrip' ? 'active' : ''}" data-filter="ontrip">Vor Ort</button>
         <button type="button" class="chip forecast ${ui.filter === 'pretrip' ? 'active' : ''}" data-filter="pretrip">Vorab / Forecast</button>
+        ${ui.countryFilter ? `<button type="button" class="chip active" id="clearCountryFilterBtn">${countryCodeToFlag(ui.countryFilter)} ${escapeHtml(getCountryName(ui.countryFilter))} ×</button>` : ''}
       </div>
       <input id="searchExpensesInput" type="search" class="search-input" placeholder="Schnellsuche nach Titel, Kategorie, Land, Notiz…" value="${escapeHtml(ui.search)}" />
     </div>
@@ -549,6 +616,18 @@ function renderOverview() {
 
   bindCommonActions(el);
   el.querySelector('#customizeHeroBtn')?.addEventListener('click', openHeroCustomizeModal);
+  el.querySelector('#editTripNotesBtn')?.addEventListener('click', () => openTripNotesModal(trip));
+  el.querySelectorAll('[data-country-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const code = btn.dataset.countryFilter;
+      ui.countryFilter = ui.countryFilter === code ? '' : code;
+      renderOverview();
+    });
+  });
+  el.querySelector('#clearCountryFilterBtn')?.addEventListener('click', () => {
+    ui.countryFilter = '';
+    renderOverview();
+  });
   el.querySelectorAll('[data-filter]').forEach(btn => {
     btn.addEventListener('click', () => {
       ui.filter = btn.dataset.filter;
@@ -570,6 +649,39 @@ function renderOverview() {
       const exp = state.expenses.find(x => x.id === btn.dataset.editExp);
       if (exp) openExpenseModal(exp);
     });
+  });
+}
+
+function openTripNotesModal(trip) {
+  openModal(`
+    ${modalHeaderHtml('Reise-Notizen')}
+    <form id="tripNotesForm">
+      <div class="field">
+        <label for="tripNotesTextarea">Notizen zu „${escapeHtml(trip.name)}“</label>
+        <textarea id="tripNotesTextarea" rows="6" maxlength="500" placeholder="Route, Hotels, Flüge, wichtige Hinweise…">${escapeHtml(trip.description || '')}</textarea>
+      </div>
+      <button type="submit" id="saveNotesBtn" class="btn btn-primary btn-block">Notizen speichern</button>
+    </form>
+  `);
+  let isSaving = false;
+  modalSheet.querySelector('#tripNotesForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (isSaving) return;
+    isSaving = true;
+    const btn = modalSheet.querySelector('#saveNotesBtn');
+    btn.disabled = true;
+    btn.textContent = 'Speichert…';
+    try {
+      const description = modalSheet.querySelector('#tripNotesTextarea').value.trim().slice(0, 500);
+      const res = await updateTrip(trip.id, { description });
+      closeModal();
+      showToast(res?.queuedOffline ? 'Notiz offline gespeichert' : 'Reise-Notizen gespeichert');
+    } catch {
+      showToast('Fehler beim Speichern');
+      isSaving = false;
+      btn.disabled = false;
+      btn.textContent = 'Notizen speichern';
+    }
   });
 }
 
@@ -1305,13 +1417,13 @@ function renderSettings() {
 
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">CSV Backup &amp; Import</h2>
+        <h2 class="card-title">CSV Backup &amp; TravelSpend-Import</h2>
       </div>
-      <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">Exportiere eure Daten im klaren UTF-8 ISO-Format (ideal für Gemini-Analysen &amp; Excel) oder importiere eine Backup-CSV zurück in diese Reise.</p>
+      <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">Exportiere alle Daten im klaren UTF-8 ISO-Format (ideal für Gemini &amp; Excel) oder importiere eine <strong>WOrLdBEReiser-</strong> bzw. <strong>TravelSpend-CSV</strong> direkt in diese Reise.</p>
       <div style="display:flex;flex-wrap:wrap;gap:10px;">
-        <button type="button" class="btn btn-primary btn-sm" id="settingsCsvExportBtn">📥 CSV Export</button>
+        <button type="button" class="btn btn-primary btn-sm" id="settingsCsvExportBtn">📥 Export als CSV</button>
         <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
-          📤 CSV Import
+          📤 CSV / TravelSpend Import
           <input type="file" id="csvImportInput" accept=".csv,text/csv" class="hidden" />
         </label>
       </div>
@@ -1324,6 +1436,7 @@ function renderSettings() {
       </div>
       <div style="font-size:13px;color:var(--text-secondary);margin-bottom:10px;">
         Status: <strong>${state.isOnline ? 'Online' : 'Offline'}</strong> · Letzter Sync: <strong>${state.lastSyncAt ? formatTimeDE(state.lastSyncAt) + ' Uhr' : 'noch nie'}</strong>
+        ${state.pendingQueueCount > 0 ? `<br><span style="color:var(--accent-amber);">⏳ ${state.pendingQueueCount} lokale Änderung(en) warten auf Sync</span>` : ''}
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;">
         <button type="button" class="btn btn-secondary btn-sm" id="settingsSyncBtn">↻ Jetzt synchronisieren</button>
@@ -1515,23 +1628,24 @@ function openEmojiPickerModal(onPick) {
 }
 
 // ---------- Add / Edit Expense Modal ----------
-async function openExpenseModal(existing = null) {
+async function openExpenseModal(existing = null, template = null) {
   const trip = getActiveTrip();
   if (!trip) return;
 
   const isEdit = Boolean(existing);
+  const src = existing || template;
   const groupInfo = existing?.spreadGroupId ? getSpreadGroupRange(existing.spreadGroupId) : null;
   const isSpread = Boolean(groupInfo && groupInfo.count > 1);
 
   const categories = trip.categories || [];
-  let selectedCat = existing?.categoryId || categories[0]?.id || 'andere';
-  let currentCurrency = existing?.currency || state.prefs.lastCurrency || trip.defaultCurrency || 'EUR';
-  let currentCountryCode = existing?.countryCode || state.prefs.lastCountryCode || '';
+  let selectedCat = src?.categoryId || categories[0]?.id || 'andere';
+  let currentCurrency = src?.currency || state.prefs.lastCurrency || trip.defaultCurrency || 'EUR';
+  let currentCountryCode = src?.countryCode || state.prefs.lastCountryCode || '';
   let currentDate = groupInfo ? groupInfo.startDate : (existing?.date || todayISO());
   let currentEndDate = groupInfo ? groupInfo.endDate : '';
   let spreadOpen = isSpread;
-  const initialAmount = groupInfo ? groupInfo.totalAmount : (existing ? existing.amount : '');
-  let currentRateToEur = existing?.exchangeRateToEur || 1;
+  const initialAmount = groupInfo ? groupInfo.totalAmount : (src ? src.amount : '');
+  let currentRateToEur = src?.exchangeRateToEur || 1;
   let currentRateDate = existing?.rateDate || currentDate;
   let manualOverride = Boolean(existing?.rateManualOverride);
 
@@ -1541,7 +1655,7 @@ async function openExpenseModal(existing = null) {
 
   const pmOptions = `<option value="">Ohne Angabe</option>` +
     (trip.paymentMethods || []).map(pm => {
-      const sel = (existing ? (existing.paymentMethod || '') : (state.prefs.lastPaymentMethod || '')) === pm;
+      const sel = (src ? (src.paymentMethod || '') : (state.prefs.lastPaymentMethod || '')) === pm;
       return `<option value="${escapeHtml(pm)}" ${sel ? 'selected' : ''}>${escapeHtml(pm)}</option>`;
     }).join('');
 
@@ -1565,7 +1679,7 @@ async function openExpenseModal(existing = null) {
   ` : '';
 
   openModal(`
-    ${modalHeaderHtml(isEdit ? (groupInfo ? 'Haupteintrag bearbeiten' : 'Ausgabe bearbeiten') : 'Neue Ausgabe')}
+    ${modalHeaderHtml(isEdit ? (groupInfo ? 'Haupteintrag bearbeiten' : 'Ausgabe bearbeiten') : (template ? 'Ausgabe duplizieren' : 'Neue Ausgabe'))}
     ${spreadBanner}
     <form id="expenseForm">
       <div class="row-amount">
@@ -1590,7 +1704,7 @@ async function openExpenseModal(existing = null) {
 
       <div class="field">
         <label for="expTitle">Beschreibung / Titel</label>
-        <input id="expTitle" type="text" required maxlength="140" placeholder="z. B. Zwei Bubble Teas bei Mixue" autocomplete="off" value="${escapeHtml(existing?.title || '')}" />
+        <input id="expTitle" type="text" required maxlength="140" placeholder="z. B. Zwei Bubble Teas bei Mixue" autocomplete="off" value="${escapeHtml(src?.title || '')}" />
         <div id="autocompleteList" class="autocomplete-list hidden"></div>
       </div>
 
@@ -1622,7 +1736,7 @@ async function openExpenseModal(existing = null) {
           <div style="font-size:14px;font-weight:600;">Vorab / Forecast-Ausgabe</div>
           <div style="font-size:11px;color:var(--text-muted);">Zählt ins Gesamtbudget, aber nicht ins laufende Tagesbudget</div>
         </div>
-        <input id="expPreTrip" type="checkbox" ${existing?.isPreTrip ? 'checked' : ''} />
+        <input id="expPreTrip" type="checkbox" ${src?.isPreTrip ? 'checked' : ''} />
       </div>
 
       <div class="row-2">
@@ -1638,11 +1752,12 @@ async function openExpenseModal(existing = null) {
 
       <div class="field">
         <label for="expNote">Notiz (optional)</label>
-        <textarea id="expNote" maxlength="1000" placeholder="Details, Ort, Wechselkurs-Info…">${escapeHtml(existing?.note || '')}</textarea>
+        <textarea id="expNote" maxlength="1000" placeholder="Details, Ort, Wechselkurs-Info…">${escapeHtml(src?.note || '')}</textarea>
       </div>
 
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
         ${isEdit ? `<button type="button" id="deleteExpBtn" class="btn btn-danger btn-sm">${groupInfo ? `Alle ${groupInfo.count} Tage löschen` : 'Löschen'}</button>` : ''}
+        ${isEdit ? `<button type="button" id="duplicateExpBtn" class="btn btn-secondary btn-sm">📋 Duplizieren</button>` : ''}
         <button type="submit" id="saveExpSubmitBtn" class="btn btn-primary" style="flex:1;">${isEdit ? 'Änderungen speichern' : 'Ausgabe speichern'}</button>
       </div>
     </form>
@@ -1814,17 +1929,31 @@ async function openExpenseModal(existing = null) {
   });
 
   if (isEdit) {
+    modalSheet.querySelector('#duplicateExpBtn')?.addEventListener('click', () => {
+      const tpl = {
+        title: titleEl.value.trim(),
+        amount: Number(amountEl.value) || initialAmount,
+        currency: currencyEl.value,
+        exchangeRateToEur: currentRateToEur,
+        categoryId: selectedCat,
+        countryCode: countryEl.value,
+        paymentMethod: modalSheet.querySelector('#expPayment').value,
+        isPreTrip: modalSheet.querySelector('#expPreTrip').checked,
+        note: modalSheet.querySelector('#expNote').value.trim()
+      };
+      openExpenseModal(null, tpl);
+    });
     modalSheet.querySelector('#deleteExpBtn').addEventListener('click', async () => {
       if (groupInfo) {
         if (!confirm(`Gesamten Haupteintrag (alle ${groupInfo.count} Tageseinträge) löschen?`)) return;
-        const cnt = await deleteSpreadGroup(trip.id, groupInfo.spreadGroupId);
+        const { count, queuedOffline } = await deleteSpreadGroup(trip.id, groupInfo.spreadGroupId);
         closeModal();
-        showToast(`${cnt} Tageseinträge gelöscht`);
+        showToast(queuedOffline ? `${count} Einträge offline gelöscht (Sync folgt)` : `${count} Tageseinträge gelöscht`);
       } else {
         if (!confirm('Diesen Eintrag wirklich löschen?')) return;
-        await deleteExpense(trip.id, existing.id);
+        const res = await deleteExpense(trip.id, existing.id);
         closeModal();
-        showToast('Ausgabe gelöscht');
+        showToast(res?.queuedOffline ? 'Offline gelöscht (Sync folgt)' : 'Ausgabe gelöscht');
       }
     });
   }
@@ -1863,7 +1992,10 @@ async function openExpenseModal(existing = null) {
         note: modalSheet.querySelector('#expNote').value.trim()
       });
       closeModal();
-      showToast(res.createdCount > 1 ? `Auf ${res.createdCount} Tage verteilt` : (isEdit ? 'Ausgabe aktualisiert' : 'Ausgabe gespeichert'));
+      const offlineSuffix = res.queuedOffline ? ' (offline – Sync folgt)' : '';
+      showToast(
+        (res.createdCount > 1 ? `Auf ${res.createdCount} Tage verteilt` : (isEdit ? 'Ausgabe aktualisiert' : 'Ausgabe gespeichert')) + offlineSuffix
+      );
     } catch (err) {
       console.error('Save expense failed:', err);
       const detail = err?.code || err?.message || 'Unbekannter Fehler';
