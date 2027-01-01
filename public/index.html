@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#06080c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="WB Ausgaben" />
+  <title>WOrLdBEReiser Ausgaben</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+  <link rel="apple-touch-icon" href="./assets/icon-192.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Auth Screen -->
+  <div id="authScreen" class="auth-screen hidden">
+    <div class="auth-card">
+      <img src="./assets/icon-192.png" alt="WOrLdBEReiser Ausgaben" class="auth-logo" />
+      <div class="auth-brand">WOrLdBEReiser</div>
+      <h1>Ausgaben</h1>
+      <p class="auth-sub">Euer gemeinsames Reise-Haushaltsbuch – offlinefähig, mit Live-Wechselkursen, Budget-Forecast, Statistiken &amp; Infografik-PDF.</p>
+
+      <button id="googleLoginBtn" type="button" class="btn-google">
+        <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+          <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.6 32.6 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.6-.4-3.9z"/>
+          <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
+          <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
+          <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.1-4.1 5.5l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>
+        </svg>
+        Mit Google anmelden
+      </button>
+
+      <div class="auth-divider">oder per E-Mail</div>
+
+      <form id="emailAuthForm" class="auth-form">
+        <div id="authNameField" class="field hidden">
+          <label for="authName">Name</label>
+          <input id="authName" type="text" placeholder="z. B. Felix" autocomplete="name" />
+        </div>
+        <div class="field">
+          <label for="authEmail">E-Mail</label>
+          <input id="authEmail" type="email" required placeholder="du@beispiel.de" autocomplete="email" />
+        </div>
+        <div class="field">
+          <label for="authPassword">Passwort</label>
+          <input id="authPassword" type="password" required minlength="6" placeholder="Mind. 6 Zeichen" autocomplete="current-password" />
+        </div>
+        <button id="emailAuthSubmit" type="submit" class="btn btn-secondary btn-block">Anmelden</button>
+      </form>
+
+      <div class="auth-toggle">
+        <span id="authToggleText">Noch kein Konto?</span>
+        <button id="authToggleBtn" type="button">Registrieren</button>
+      </div>
+      <div id="authError" class="auth-error hidden"></div>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="appShell" class="hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <button id="tripSwitcherBtn" type="button" class="brand-btn" title="Reise wechseln">
+          <img src="./assets/icon-192.png" alt="WB" />
+          <div class="brand-meta">
+            <div id="topbarTripName" class="brand-title">WOrLdBEReiser Ausgaben</div>
+            <div id="topbarTripSub" class="brand-sub">Reise auswählen ▾</div>
+          </div>
+        </button>
+
+        <button id="syncBtn" type="button" class="sync-btn" title="Jetzt synchronisieren">
+          <span class="sync-dot"></span>
+          <span class="sync-icon">↻</span>
+          <span id="syncLabel">Sync</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- View: Übersicht / Ausgaben -->
+      <section id="view-overview" class="view-section"></section>
+
+      <!-- View: Statistiken -->
+      <section id="view-stats" class="view-section hidden"></section>
+
+      <!-- View: Reisen & Wiederkehrend -->
+      <section id="view-trips" class="view-section hidden"></section>
+
+      <!-- View: Einstellungen -->
+      <section id="view-settings" class="view-section hidden"></section>
+    </main>
+
+    <button id="fabAdd" type="button" class="fab" aria-label="Neue Ausgabe hinzufügen">+</button>
+
+    <nav class="bottom-nav" aria-label="Hauptnavigation">
+      <div class="bottom-nav-inner">
+        <button type="button" class="nav-btn active" data-tab="overview">
+          <span class="nav-icon">📒</span>
+          <span>Ausgaben</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="stats">
+          <span class="nav-icon">📊</span>
+          <span>Statistik</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="trips">
+          <span class="nav-icon">🌍</span>
+          <span>Reisen</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="settings">
+          <span class="nav-icon">⚙️</span>
+          <span>Mehr</span>
+        </button>
+      </div>
+    </nav>
+  </div>
+
+  <!-- Modal Container -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div id="modalSheet" class="modal-sheet" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+.firebase/
+.runtimeconfig.json
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+node_modules/
+.DS_Store
+*.log
+.env
+.env.*

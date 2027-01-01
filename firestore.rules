@@ -1,0 +1,438 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — WOrLdBEReiser Ausgaben
+// ===============================================================
+//
+// Collection: users/{userId}
+// Document ID: Firebase Auth UID
+// Access: Strictly owner-only (contains PII such as email).
+// Fields:
+//   - displayName: string (optional, 0..100 chars)
+//   - email: string (optional, valid email format, <= 254 chars)
+//   - photoURL: string | null (optional, http/https URL or empty, <= 1000 chars)
+//   - lastTripId: string | null (optional, <= 128 chars)
+//   - lastCurrency: string | null (optional, empty or 3-letter ISO code)
+//   - lastCountryCode: string | null (optional, empty or 2-letter ISO code)
+//   - lastPaymentMethod: string | null (optional, <= 60 chars)
+//   - updatedAt: number (optional, >= 0, epoch ms)
+//
+// Collection: trips/{tripId}
+// Document ID: Auto-generated or client-generated ID
+// Access: Members only (read/update), owner only (delete).
+//         Non-members may update ONLY to join via a valid active invite code.
+// Fields:
+//   - ownerId: string (required, 1..128 chars, immutable)
+//   - memberIds: list<string> (required, 1..20 items; ownerId must remain inside)
+//   - members: map<uid, { displayName, email, photoURL, joinedAt }> (required, <= 20 entries)
+//   - name: string (required, 1..100 chars)
+//   - description: string (optional, 0..500 chars)
+//   - startDate: string (required, YYYY-MM-DD, 10 chars)
+//   - endDate: string (optional, '' or YYYY-MM-DD, 10 chars)
+//   - budgetEur: number (required, >= 0)
+//   - baseCurrency: string (required, must be 'EUR')
+//   - defaultCurrency: string (required, 3-letter uppercase ISO code)
+//   - status: string (required, 'active' | 'upcoming' | 'completed')
+//   - inviteCode: string (required, 6..20 chars)
+//   - joinInviteCode: string (optional, 0..20 chars; validated when joining)
+//   - categories: list (optional, <= 60 items)
+//   - paymentMethods: list (optional, <= 30 items)
+//   - createdAt: number (required, >= 0, immutable)
+//   - updatedAt: number (required, >= 0)
+//
+// Subcollection: trips/{tripId}/expenses/{expenseId}
+// Access: Members of parent trip only (read/create/update/delete).
+// Fields:
+//   - title: string (required, 1..140 chars)
+//   - amount: number (required, > 0)
+//   - amountEur: number (required, > 0)
+//   - exchangeRateToEur: number (required, > 0)
+//   - currency: string (required, 3-letter uppercase ISO code)
+//   - date: string (required, YYYY-MM-DD, 10 chars)
+//   - spreadDays: int (required, 1..1825)
+//   - isPreTrip: bool (required)
+//   - note: string (optional, 0..1000 chars)
+//   - Additional optional app metadata fields (id, tripId, categoryId,
+//     paymentMethod, countryCode, countryName, location, paidBy, paidByName,
+//     spreadStartDate, spreadEndDate, recurringRuleId, isRecurringInstance,
+//     fxDate, fxSource, tags, source, createdBy, createdAt, updatedAt).
+//
+// Subcollection: trips/{tripId}/recurring/{ruleId}
+// Access: Members of parent trip only (read/create/update/delete).
+// Fields:
+//   - title: string (required, 1..140 chars)
+//   - amount: number (required, > 0)
+//   - currency: string (required, 3-letter uppercase ISO code)
+//   - frequency: string (required, 'daily' | 'weekly' | 'monthly')
+//   - interval: int (required, 1..12)
+//   - active: bool (required)
+//   - Additional optional app metadata fields (id, tripId, amountEur,
+//     exchangeRateToEur, categoryId, paymentMethod, countryCode, countryName,
+//     paidBy, paidByName, note, startDate, endDate, nextDueDate,
+//     lastGeneratedDate, spreadDays, isPreTrip, createdBy, createdAt, updatedAt).
+//
+// Collection: invites/{inviteCode}
+// Document ID: Invite code (6..20 chars)
+// Access: Authenticated `get` only; `list` is strictly denied to prevent enumeration.
+//         Create/update/delete restricted to owner (and verified trip member on create).
+// Fields:
+//   - tripId: string (required, 1..128 chars, immutable)
+//   - ownerId: string (required, 1..128 chars, immutable)
+//   - active: bool (required; must be true on create)
+//   - tripName: string (optional, <= 100 chars)
+//   - code / inviteCode: string (optional, 6..20 chars)
+//   - createdAt, updatedAt, expiresAt: number (optional, >= 0)
+//   - usesCount, maxUses: int (optional, >= 0)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------
+    // Core Helper Functions
+    // ---------------------------------------------------------------
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || data[field] == null || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(val) {
+      return val is string &&
+        val.size() <= 254 &&
+        val.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidOptionalUrl(val) {
+      return val is string &&
+        val.size() <= 1000 &&
+        (val == '' || val.matches("^https://.*") || val.matches("^http://.*"));
+    }
+
+    function isValidDateOnly(val) {
+      return val is string &&
+        val.size() == 10 &&
+        val.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidCurrencyCode(val) {
+      return val is string &&
+        val.size() == 3 &&
+        val.matches("^[A-Z]{3}$");
+    }
+
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isTripMember(tripId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/trips/$(tripId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/trips/$(tripId)).data.memberIds;
+    }
+
+    function isValidInviteForTrip(inviteCode, tripId) {
+      return isValidString(inviteCode, 6, 20) &&
+        exists(/databases/$(database)/documents/invites/$(inviteCode)) &&
+        get(/databases/$(database)/documents/invites/$(inviteCode)).data.tripId == tripId &&
+        get(/databases/$(database)/documents/invites/$(inviteCode)).data.active == true;
+    }
+
+    // ---------------------------------------------------------------
+    // Domain Validators (enforced on BOTH create and update)
+    // ---------------------------------------------------------------
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(data, [
+          'displayName', 'email', 'photoURL',
+          'lastTripId', 'lastCurrency', 'lastCountryCode', 'lastPaymentMethod',
+          'updatedAt'
+        ]) &&
+        isValidOptionalString(data, 'displayName', 0, 100) &&
+        (!('email' in data) || data.email == null || data.email == '' || isValidEmail(data.email)) &&
+        (!('photoURL' in data) || data.photoURL == null || isValidOptionalUrl(data.photoURL)) &&
+        isValidOptionalString(data, 'lastTripId', 0, 128) &&
+        (!('lastCurrency' in data) || data.lastCurrency == null || data.lastCurrency == '' || isValidCurrencyCode(data.lastCurrency)) &&
+        isValidOptionalString(data, 'lastCountryCode', 0, 2) &&
+        isValidOptionalString(data, 'lastPaymentMethod', 0, 60) &&
+        isValidOptionalNumber(data, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isValidMemberEntry(entry) {
+      return entry is map &&
+        hasOnlyAllowedFields(entry, ['displayName', 'email', 'photoURL', 'joinedAt']) &&
+        isValidOptionalString(entry, 'displayName', 0, 100) &&
+        (!('email' in entry) || entry.email == null || entry.email == '' || isValidEmail(entry.email)) &&
+        (!('photoURL' in entry) || entry.photoURL == null || isValidOptionalUrl(entry.photoURL)) &&
+        isValidOptionalNumber(entry, 'joinedAt', 0, 9999999999999);
+    }
+
+    function isValidTrip(data) {
+      return hasOnlyAllowedFields(data, [
+          'ownerId', 'memberIds', 'members',
+          'name', 'description', 'startDate', 'endDate',
+          'budgetEur', 'baseCurrency', 'defaultCurrency',
+          'status', 'inviteCode', 'joinInviteCode',
+          'categories', 'paymentMethods',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll([
+          'ownerId', 'memberIds', 'members',
+          'name', 'startDate',
+          'budgetEur', 'baseCurrency', 'defaultCurrency',
+          'status', 'inviteCode',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidString(data.ownerId, 1, 128) &&
+        data.memberIds is list &&
+        data.memberIds.size() >= 1 &&
+        data.memberIds.size() <= 20 &&
+        data.members is map &&
+        data.members.size() <= 20 &&
+        isValidString(data.name, 1, 100) &&
+        (!('description' in data) || isValidString(data.description, 0, 500)) &&
+        isValidDateOnly(data.startDate) &&
+        (!('endDate' in data) || data.endDate == '' || isValidDateOnly(data.endDate)) &&
+        data.budgetEur is number && data.budgetEur >= 0 && data.budgetEur <= 100000000 &&
+        data.baseCurrency == 'EUR' &&
+        isValidCurrencyCode(data.defaultCurrency) &&
+        data.status in ['active', 'upcoming', 'completed'] &&
+        isValidString(data.inviteCode, 6, 20) &&
+        (!('joinInviteCode' in data) || isValidString(data.joinInviteCode, 0, 20)) &&
+        (!('categories' in data) || (data.categories is list && data.categories.size() <= 60)) &&
+        (!('paymentMethods' in data) || (data.paymentMethods is list && data.paymentMethods.size() <= 30)) &&
+        data.createdAt is number && data.createdAt >= 0 &&
+        data.updatedAt is number && data.updatedAt >= 0;
+    }
+
+    function isMemberTripUpdate() {
+      return request.auth.uid in resource.data.memberIds &&
+        isValidTrip(request.resource.data) &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        resource.data.ownerId in request.resource.data.memberIds;
+    }
+
+    function isInviteJoinTripUpdate(tripId) {
+      return !(request.auth.uid in resource.data.memberIds) &&
+        isValidTrip(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'memberIds', 'members', 'joinInviteCode', 'updatedAt'
+        ]) &&
+        request.auth.uid in request.resource.data.memberIds &&
+        request.resource.data.memberIds.hasAll(resource.data.memberIds) &&
+        request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1 &&
+        request.resource.data.memberIds.size() <= 20 &&
+        request.resource.data.joinInviteCode == resource.data.inviteCode &&
+        isValidInviteForTrip(request.resource.data.joinInviteCode, tripId) &&
+        request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([request.auth.uid]) &&
+        (!(request.auth.uid in request.resource.data.members) ||
+          isValidMemberEntry(request.resource.data.members[request.auth.uid]));
+    }
+
+    function isValidExpense(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'tripId',
+          'title', 'amount', 'amountEur', 'exchangeRateToEur', 'currency',
+          'date', 'endDate', 'spreadDays', 'spreadStartDate', 'spreadEndDate', 'isPreTrip',
+          'note', 'categoryId', 'paymentMethod',
+          'countryCode', 'countryName', 'location',
+          'paidBy', 'paidByName',
+          'recurringId', 'recurringRuleId', 'isRecurringInstance',
+          'rateDate', 'rateManualOverride', 'fxDate', 'fxSource', 'tags', 'source',
+          'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll([
+          'title', 'amount', 'amountEur', 'exchangeRateToEur',
+          'currency', 'date', 'spreadDays', 'isPreTrip'
+        ]) &&
+        isValidOptionalString(data, 'id', 0, 128) &&
+        isValidOptionalString(data, 'tripId', 0, 128) &&
+        isValidString(data.title, 1, 140) &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        data.amountEur is number && data.amountEur > 0 && data.amountEur <= 100000000 &&
+        data.exchangeRateToEur is number && data.exchangeRateToEur > 0 && data.exchangeRateToEur <= 10000000 &&
+        isValidCurrencyCode(data.currency) &&
+        isValidDateOnly(data.date) &&
+        (!('endDate' in data) || data.endDate == null || data.endDate == '' || isValidDateOnly(data.endDate)) &&
+        data.spreadDays is int && data.spreadDays >= 1 && data.spreadDays <= 1825 &&
+        (!('spreadStartDate' in data) || data.spreadStartDate == null || data.spreadStartDate == '' || isValidDateOnly(data.spreadStartDate)) &&
+        (!('spreadEndDate' in data) || data.spreadEndDate == null || data.spreadEndDate == '' || isValidDateOnly(data.spreadEndDate)) &&
+        data.isPreTrip is bool &&
+        isValidOptionalString(data, 'note', 0, 1000) &&
+        isValidOptionalString(data, 'categoryId', 0, 64) &&
+        isValidOptionalString(data, 'paymentMethod', 0, 60) &&
+        isValidOptionalString(data, 'countryCode', 0, 2) &&
+        isValidOptionalString(data, 'countryName', 0, 80) &&
+        isValidOptionalString(data, 'location', 0, 120) &&
+        isValidOptionalString(data, 'paidBy', 0, 128) &&
+        isValidOptionalString(data, 'paidByName', 0, 100) &&
+        isValidOptionalString(data, 'recurringId', 0, 128) &&
+        isValidOptionalString(data, 'recurringRuleId', 0, 128) &&
+        isValidOptionalBool(data, 'isRecurringInstance') &&
+        isValidOptionalString(data, 'rateDate', 0, 32) &&
+        isValidOptionalBool(data, 'rateManualOverride') &&
+        isValidOptionalString(data, 'fxDate', 0, 32) &&
+        isValidOptionalString(data, 'fxSource', 0, 60) &&
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 20)) &&
+        isValidOptionalString(data, 'source', 0, 40) &&
+        isValidOptionalString(data, 'createdBy', 0, 128) &&
+        isValidOptionalString(data, 'createdByName', 0, 100) &&
+        isValidOptionalNumber(data, 'createdAt', 0, 9999999999999) &&
+        isValidOptionalNumber(data, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isValidRecurringRule(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'tripId',
+          'title', 'amount', 'amountEur', 'exchangeRateToEur', 'currency',
+          'frequency', 'interval', 'active',
+          'startDate', 'endDate', 'nextDueDate', 'lastGeneratedDate',
+          'maxOccurrences', 'dayOfMonth', 'generatedDates',
+          'spreadDays', 'isPreTrip',
+          'note', 'categoryId', 'paymentMethod',
+          'countryCode', 'countryName',
+          'paidBy', 'paidByName',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll([
+          'title', 'amount', 'currency', 'frequency', 'interval', 'active'
+        ]) &&
+        isValidOptionalString(data, 'id', 0, 128) &&
+        isValidOptionalString(data, 'tripId', 0, 128) &&
+        isValidString(data.title, 1, 140) &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        (!('amountEur' in data) || data.amountEur == null || (data.amountEur is number && data.amountEur >= 0 && data.amountEur <= 100000000)) &&
+        (!('exchangeRateToEur' in data) || data.exchangeRateToEur == null || (data.exchangeRateToEur is number && data.exchangeRateToEur > 0 && data.exchangeRateToEur <= 10000000)) &&
+        isValidCurrencyCode(data.currency) &&
+        data.frequency in ['daily', 'weekly', 'monthly'] &&
+        data.interval is int && data.interval >= 1 && data.interval <= 12 &&
+        data.active is bool &&
+        (!('startDate' in data) || data.startDate == null || data.startDate == '' || isValidDateOnly(data.startDate)) &&
+        (!('endDate' in data) || data.endDate == null || data.endDate == '' || isValidDateOnly(data.endDate)) &&
+        (!('nextDueDate' in data) || data.nextDueDate == null || data.nextDueDate == '' || isValidDateOnly(data.nextDueDate)) &&
+        (!('lastGeneratedDate' in data) || data.lastGeneratedDate == null || data.lastGeneratedDate == '' || isValidDateOnly(data.lastGeneratedDate)) &&
+        (!('maxOccurrences' in data) || data.maxOccurrences == null || (data.maxOccurrences is int && data.maxOccurrences >= 0 && data.maxOccurrences <= 365)) &&
+        (!('dayOfMonth' in data) || data.dayOfMonth == null || (data.dayOfMonth is int && data.dayOfMonth >= 1 && data.dayOfMonth <= 31)) &&
+        (!('generatedDates' in data) || (data.generatedDates is list && data.generatedDates.size() <= 400)) &&
+        (!('spreadDays' in data) || (data.spreadDays is int && data.spreadDays >= 1 && data.spreadDays <= 1825)) &&
+        isValidOptionalBool(data, 'isPreTrip') &&
+        isValidOptionalString(data, 'note', 0, 1000) &&
+        isValidOptionalString(data, 'categoryId', 0, 64) &&
+        isValidOptionalString(data, 'paymentMethod', 0, 60) &&
+        isValidOptionalString(data, 'countryCode', 0, 2) &&
+        isValidOptionalString(data, 'countryName', 0, 80) &&
+        isValidOptionalString(data, 'paidBy', 0, 128) &&
+        isValidOptionalString(data, 'paidByName', 0, 100) &&
+        isValidOptionalString(data, 'createdBy', 0, 128) &&
+        isValidOptionalNumber(data, 'createdAt', 0, 9999999999999) &&
+        isValidOptionalNumber(data, 'updatedAt', 0, 9999999999999);
+    }
+
+    function isValidInvite(data) {
+      return hasOnlyAllowedFields(data, [
+          'tripId', 'tripName', 'ownerId', 'code', 'inviteCode',
+          'active', 'createdAt', 'updatedAt', 'expiresAt',
+          'usesCount', 'maxUses'
+        ]) &&
+        data.keys().hasAll(['tripId', 'ownerId', 'active']) &&
+        isValidString(data.tripId, 1, 128) &&
+        isValidOptionalString(data, 'tripName', 0, 100) &&
+        isValidString(data.ownerId, 1, 128) &&
+        isValidOptionalString(data, 'code', 6, 20) &&
+        isValidOptionalString(data, 'inviteCode', 6, 20) &&
+        data.active is bool &&
+        isValidOptionalNumber(data, 'createdAt', 0, 9999999999999) &&
+        isValidOptionalNumber(data, 'updatedAt', 0, 9999999999999) &&
+        isValidOptionalNumber(data, 'expiresAt', 0, 9999999999999) &&
+        (!('usesCount' in data) || (data.usesCount is int && data.usesCount >= 0 && data.usesCount <= 10000)) &&
+        (!('maxUses' in data) || (data.maxUses is int && data.maxUses >= 0 && data.maxUses <= 10000));
+    }
+
+    // ---------------------------------------------------------------
+    // Collection Rules
+    // ---------------------------------------------------------------
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidUser(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    match /trips/{tripId} {
+      allow read: if isAuthenticated() && request.auth.uid in resource.data.memberIds;
+      allow create: if isAuthenticated() &&
+        isValidTrip(request.resource.data) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.auth.uid in request.resource.data.memberIds;
+      allow update: if isAuthenticated() && (
+        isMemberTripUpdate() ||
+        isInviteJoinTripUpdate(tripId)
+      );
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      match /expenses/{expenseId} {
+        allow read: if isTripMember(tripId);
+        allow create: if isTripMember(tripId) && isValidExpense(request.resource.data);
+        allow update: if isTripMember(tripId) &&
+          isValidExpense(request.resource.data) &&
+          (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+          (!('createdBy' in resource.data) || request.resource.data.createdBy == resource.data.createdBy);
+        allow delete: if isTripMember(tripId);
+      }
+
+      match /recurring/{ruleId} {
+        allow read: if isTripMember(tripId);
+        allow create: if isTripMember(tripId) && isValidRecurringRule(request.resource.data);
+        allow update: if isTripMember(tripId) &&
+          isValidRecurringRule(request.resource.data) &&
+          (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+          (!('createdBy' in resource.data) || request.resource.data.createdBy == resource.data.createdBy);
+        allow delete: if isTripMember(tripId);
+      }
+    }
+
+    match /invites/{inviteCode} {
+      allow get: if isAuthenticated();
+      allow list: if false; // Strictly prevent invite enumeration
+      allow create: if isAuthenticated() &&
+        isValidString(inviteCode, 6, 20) &&
+        isValidInvite(request.resource.data) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.active == true &&
+        existsAfter(/databases/$(database)/documents/trips/$(request.resource.data.tripId)) &&
+        request.auth.uid in getAfter(/databases/$(database)/documents/trips/$(request.resource.data.tripId)).data.memberIds;
+      allow update: if isAuthenticated() &&
+        resource.data.ownerId == request.auth.uid &&
+        isValidInvite(request.resource.data) &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.tripId == resource.data.tripId;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // Default deny for everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

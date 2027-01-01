@@ -1,0 +1,620 @@
+// Zentraler State-, Auth-, Firestore- & Offline-Sync-Store für WOrLdBEReiser Ausgaben
+
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
+  signOut,
+  onAuthStateChanged
+} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  query,
+  where,
+  onSnapshot,
+  writeBatch,
+  waitForPendingWrites,
+  enableNetwork,
+  arrayUnion
+} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js';
+
+import { FIREBASE_CONFIG } from './firebase-config.js';
+import { DEFAULT_CATEGORIES, DEFAULT_PAYMENT_METHODS } from './constants.js';
+import { computeRecurringDates, daysBetweenInclusive, generateId, generateInviteCode, todayISO } from './utils.js';
+import { getExchangeRateToEur } from './fx.js';
+
+const LAST_SYNC_KEY = 'wb_ausgaben_last_sync_v1';
+const PREFS_KEY = 'wb_ausgaben_prefs_v1';
+
+const app = initializeApp(FIREBASE_CONFIG);
+export const auth = getAuth(app);
+
+let db;
+try {
+  db = initializeFirestore(app, {
+    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+  });
+} catch {
+  db = initializeFirestore(app, {
+    localCache: persistentLocalCache()
+  });
+}
+export { db };
+
+const listeners = new Set();
+let unsubTrips = null;
+let unsubExpenses = null;
+let unsubRecurring = null;
+
+function loadPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function savePrefs(patch) {
+  const next = { ...loadPrefs(), ...patch };
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+  state.prefs = next;
+  return next;
+}
+
+const initialPrefs = loadPrefs();
+
+export const state = {
+  authReady: false,
+  user: null,
+  trips: [],
+  activeTripId: initialPrefs.activeTripId || null,
+  expenses: [],
+  recurring: [],
+  isOnline: navigator.onLine,
+  isSyncing: false,
+  hasPendingWrites: false,
+  lastSyncAt: Number(localStorage.getItem(LAST_SYNC_KEY) || 0) || null,
+  syncError: null,
+  prefs: {
+    lastCurrency: initialPrefs.lastCurrency || 'EUR',
+    lastCountryCode: initialPrefs.lastCountryCode || '',
+    lastCountryName: initialPrefs.lastCountryName || '',
+    lastPaymentMethod: initialPrefs.lastPaymentMethod ?? '',
+    activeTripId: initialPrefs.activeTripId || null
+  }
+};
+
+export function subscribe(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+function emit() {
+  listeners.forEach(fn => {
+    try { fn(state); } catch (e) { console.error(e); }
+  });
+}
+
+function markSynced() {
+  state.lastSyncAt = Date.now();
+  state.syncError = null;
+  try { localStorage.setItem(LAST_SYNC_KEY, String(state.lastSyncAt)); } catch { /* ignore */ }
+}
+
+export function getActiveTrip() {
+  if (!state.trips.length) return null;
+  return state.trips.find(t => t.id === state.activeTripId) || state.trips[0];
+}
+
+export function updatePrefs(patch) {
+  savePrefs(patch);
+  if (state.user && navigator.onLine) {
+    setDoc(doc(db, 'users', state.user.uid), {
+      lastTripId: state.prefs.activeTripId || '',
+      lastCurrency: state.prefs.lastCurrency || 'EUR',
+      lastCountryCode: state.prefs.lastCountryCode || '',
+      lastPaymentMethod: state.prefs.lastPaymentMethod || '',
+      updatedAt: Date.now()
+    }, { merge: true }).catch(() => {});
+  }
+  emit();
+}
+
+// ---------- Online/Offline Events ----------
+window.addEventListener('online', () => {
+  state.isOnline = true;
+  emit();
+  manualSync({ silent: true });
+});
+
+window.addEventListener('offline', () => {
+  state.isOnline = false;
+  emit();
+});
+
+export async function manualSync({ silent = false } = {}) {
+  if (!state.user) return;
+  if (!navigator.onLine) {
+    state.isOnline = false;
+    state.syncError = 'Keine Internetverbindung';
+    emit();
+    return;
+  }
+  state.isOnline = true;
+  state.isSyncing = true;
+  state.syncError = null;
+  emit();
+  try {
+    await enableNetwork(db);
+    await waitForPendingWrites(db);
+    const active = getActiveTrip();
+    if (active && state.prefs.lastCurrency && state.prefs.lastCurrency !== 'EUR') {
+      await getExchangeRateToEur(state.prefs.lastCurrency, todayISO());
+    }
+    state.hasPendingWrites = false;
+    markSynced();
+  } catch (err) {
+    console.warn('Sync warning:', err);
+    if (!silent) state.syncError = 'Sync fehlgeschlagen';
+  } finally {
+    state.isSyncing = false;
+    emit();
+  }
+}
+
+// ---------- Auth ----------
+export function initAuth() {
+  getRedirectResult(auth).catch(() => {});
+  onAuthStateChanged(auth, async (user) => {
+    state.authReady = true;
+    state.user = user;
+    if (user) {
+      // User-Profil speichern/aktualisieren (non-blocking)
+      setDoc(doc(db, 'users', user.uid), {
+        displayName: user.displayName || '',
+        email: user.email || '',
+        photoURL: user.photoURL || '',
+        updatedAt: Date.now()
+      }, { merge: true }).catch(() => {});
+      listenTrips(user.uid);
+    } else {
+      cleanupListeners();
+      state.trips = [];
+      state.expenses = [];
+      state.recurring = [];
+    }
+    emit();
+  });
+}
+
+export async function loginWithGoogle() {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    await signInWithPopup(auth, provider);
+  } catch (err) {
+    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/cancelled-popup-request') {
+      await signInWithRedirect(auth, provider);
+    } else {
+      throw err;
+    }
+  }
+}
+
+export async function loginWithEmail(email, password) {
+  await signInWithEmailAndPassword(auth, email, password);
+}
+
+export async function registerWithEmail(name, email, password) {
+  const cred = await createUserWithEmailAndPassword(auth, email, password);
+  if (name) {
+    await updateProfile(cred.user, { displayName: name });
+  }
+}
+
+export async function logout() {
+  cleanupListeners();
+  await signOut(auth);
+}
+
+function cleanupListeners() {
+  if (unsubTrips) { unsubTrips(); unsubTrips = null; }
+  if (unsubExpenses) { unsubExpenses(); unsubExpenses = null; }
+  if (unsubRecurring) { unsubRecurring(); unsubRecurring = null; }
+}
+
+function listenTrips(uid) {
+  if (unsubTrips) unsubTrips();
+  const q = query(collection(db, 'trips'), where('memberIds', 'array-contains', uid));
+  unsubTrips = onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
+    state.hasPendingWrites = snap.metadata.hasPendingWrites;
+    if (!snap.metadata.fromCache) {
+      markSynced();
+    }
+    const trips = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    trips.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    state.trips = trips;
+
+    if (trips.length > 0) {
+      const stillValid = trips.some(t => t.id === state.activeTripId);
+      if (!stillValid) {
+        const activeFirst = trips.find(t => t.status === 'active') || trips[0];
+        state.activeTripId = activeFirst.id;
+        savePrefs({ activeTripId: activeFirst.id });
+      }
+      listenActiveTripData(state.activeTripId);
+    } else {
+      if (unsubExpenses) { unsubExpenses(); unsubExpenses = null; }
+      if (unsubRecurring) { unsubRecurring(); unsubRecurring = null; }
+      state.expenses = [];
+      state.recurring = [];
+    }
+    emit();
+  }, (err) => {
+    console.error('Trips listener error:', err);
+    state.syncError = err.message;
+    emit();
+  });
+}
+
+function listenActiveTripData(tripId) {
+  if (unsubExpenses) unsubExpenses();
+  if (unsubRecurring) unsubRecurring();
+
+  unsubExpenses = onSnapshot(
+    collection(db, 'trips', tripId, 'expenses'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      state.hasPendingWrites = snap.metadata.hasPendingWrites;
+      if (!snap.metadata.fromCache) markSynced();
+      const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      items.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || 0) - (a.createdAt || 0));
+      state.expenses = items;
+      emit();
+    },
+    (err) => console.error('Expenses listener error:', err)
+  );
+
+  unsubRecurring = onSnapshot(
+    collection(db, 'trips', tripId, 'recurring'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      const rules = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      rules.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      state.recurring = rules;
+      emit();
+    },
+    (err) => console.error('Recurring listener error:', err)
+  );
+}
+
+export function selectTrip(tripId) {
+  if (state.activeTripId === tripId) return;
+  state.activeTripId = tripId;
+  savePrefs({ activeTripId: tripId });
+  listenActiveTripData(tripId);
+  emit();
+}
+
+// ---------- Trip CRUD & Sharing ----------
+export async function createTrip({ name, description = '', startDate, endDate = '', budgetEur = 0, status = 'active', defaultCurrency = 'EUR' }) {
+  if (!state.user) throw new Error('Nicht angemeldet');
+  const tripId = generateId('trip');
+  const inviteCode = generateInviteCode(10);
+  const now = Date.now();
+  const uid = state.user.uid;
+
+  const tripData = {
+    name: String(name).trim().slice(0, 100),
+    description: String(description || '').trim().slice(0, 500),
+    startDate: startDate || todayISO(),
+    endDate: endDate || '',
+    budgetEur: Math.max(0, Number(budgetEur) || 0),
+    baseCurrency: 'EUR',
+    defaultCurrency: (defaultCurrency || 'EUR').toUpperCase().slice(0, 3),
+    status: ['active', 'upcoming', 'completed'].includes(status) ? status : 'active',
+    ownerId: uid,
+    memberIds: [uid],
+    members: {
+      [uid]: {
+        displayName: state.user.displayName || state.user.email || 'Reisende/r',
+        email: state.user.email || '',
+        photoURL: state.user.photoURL || '',
+        joinedAt: now
+      }
+    },
+    inviteCode,
+    categories: DEFAULT_CATEGORIES.map(c => ({ ...c })),
+    paymentMethods: [...DEFAULT_PAYMENT_METHODS],
+    createdAt: now,
+    updatedAt: now
+  };
+
+  await setDoc(doc(db, 'trips', tripId), tripData);
+  await setDoc(doc(db, 'invites', inviteCode), {
+    tripId,
+    tripName: tripData.name,
+    ownerId: uid,
+    active: true,
+    createdAt: now
+  });
+
+  state.activeTripId = tripId;
+  savePrefs({ activeTripId: tripId });
+  listenActiveTripData(tripId);
+  emit();
+  return tripId;
+}
+
+export async function updateTrip(tripId, patch) {
+  if (!state.user) return;
+  const data = { ...patch, updatedAt: Date.now() };
+  await updateDoc(doc(db, 'trips', tripId), data);
+}
+
+export async function regenerateInviteCode(trip) {
+  if (!state.user || trip.ownerId !== state.user.uid) return null;
+  const oldCode = trip.inviteCode;
+  const newCode = generateInviteCode(10);
+  const now = Date.now();
+  await setDoc(doc(db, 'invites', newCode), {
+    tripId: trip.id,
+    tripName: trip.name,
+    ownerId: state.user.uid,
+    active: true,
+    createdAt: now
+  });
+  await updateDoc(doc(db, 'trips', trip.id), { inviteCode: newCode, updatedAt: now });
+  if (oldCode) {
+    deleteDoc(doc(db, 'invites', oldCode)).catch(() => {});
+  }
+  return newCode;
+}
+
+export async function joinTripByCode(rawCode) {
+  if (!state.user) throw new Error('Bitte melde dich zuerst an.');
+  const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length < 6) throw new Error('Ungültiger Beitrittscode.');
+
+  const inviteSnap = await getDoc(doc(db, 'invites', code));
+  if (!inviteSnap.exists() || !inviteSnap.data().active) {
+    throw new Error('Dieser Einladungscode wurde nicht gefunden oder ist abgelaufen.');
+  }
+  const { tripId, tripName } = inviteSnap.data();
+  const uid = state.user.uid;
+  const now = Date.now();
+
+  await updateDoc(doc(db, 'trips', tripId), {
+    memberIds: arrayUnion(uid),
+    [`members.${uid}`]: {
+      displayName: state.user.displayName || state.user.email || 'Mitreisende/r',
+      email: state.user.email || '',
+      photoURL: state.user.photoURL || '',
+      joinedAt: now
+    },
+    joinInviteCode: code,
+    updatedAt: now
+  });
+
+  state.activeTripId = tripId;
+  savePrefs({ activeTripId: tripId });
+  listenActiveTripData(tripId);
+  emit();
+  return { tripId, tripName };
+}
+
+export async function deleteTrip(tripId) {
+  if (!state.user) return;
+  const trip = state.trips.find(t => t.id === tripId);
+  if (!trip || trip.ownerId !== state.user.uid) return;
+  if (trip.inviteCode) {
+    deleteDoc(doc(db, 'invites', trip.inviteCode)).catch(() => {});
+  }
+  await deleteDoc(doc(db, 'trips', tripId));
+}
+
+// ---------- Expense CRUD ----------
+export async function saveExpense(tripId, expenseInput) {
+  if (!state.user || !tripId) throw new Error('Keine aktive Reise');
+  const id = expenseInput.id || generateId('exp');
+  const now = Date.now();
+  const date = expenseInput.date || todayISO();
+  const endDate = expenseInput.endDate && expenseInput.endDate >= date ? expenseInput.endDate : date;
+  const spreadDays = daysBetweenInclusive(date, endDate);
+  const amount = Number(expenseInput.amount);
+  const exchangeRateToEur = Number(expenseInput.exchangeRateToEur) || 1;
+  const amountEur = Number(expenseInput.amountEur) || Number((amount * exchangeRateToEur).toFixed(4));
+
+  const payload = {
+    title: String(expenseInput.title || '').trim().slice(0, 140),
+    amount,
+    currency: String(expenseInput.currency || 'EUR').toUpperCase().slice(0, 3),
+    amountEur: Number(amountEur.toFixed(2)),
+    exchangeRateToEur,
+    rateDate: expenseInput.rateDate || date,
+    rateManualOverride: Boolean(expenseInput.rateManualOverride),
+    categoryId: expenseInput.categoryId || 'andere',
+    countryCode: String(expenseInput.countryCode || '').toUpperCase().slice(0, 2),
+    countryName: String(expenseInput.countryName || '').slice(0, 80),
+    date,
+    endDate,
+    spreadDays,
+    isPreTrip: Boolean(expenseInput.isPreTrip),
+    paymentMethod: String(expenseInput.paymentMethod || '').slice(0, 60),
+    note: String(expenseInput.note || '').slice(0, 1000),
+    recurringId: expenseInput.recurringId || '',
+    createdBy: expenseInput.createdBy || state.user.uid,
+    createdByName: expenseInput.createdByName || state.user.displayName || state.user.email || '',
+    createdAt: expenseInput.createdAt || now,
+    updatedAt: now
+  };
+
+  // Letzte Auswahl merken (Währung, Land, Zahlungsmittel)
+  savePrefs({
+    lastCurrency: payload.currency,
+    lastCountryCode: payload.countryCode || state.prefs.lastCountryCode,
+    lastCountryName: payload.countryName || state.prefs.lastCountryName,
+    lastPaymentMethod: payload.paymentMethod
+  });
+
+  await setDoc(doc(db, 'trips', tripId, 'expenses', id), payload);
+  return { id, ...payload };
+}
+
+export async function deleteExpense(tripId, expenseId) {
+  if (!state.user || !tripId || !expenseId) return;
+  await deleteDoc(doc(db, 'trips', tripId, 'expenses', expenseId));
+}
+
+export async function importExpensesBatch(tripId, expensesList) {
+  if (!state.user || !tripId || !expensesList.length) return 0;
+  let count = 0;
+  for (let i = 0; i < expensesList.length; i += 400) {
+    const chunk = expensesList.slice(i, i + 400);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      const id = item.id || generateId('exp');
+      const { id: _ignore, ...data } = item;
+      batch.set(doc(db, 'trips', tripId, 'expenses', id), data);
+      count++;
+    }
+    await batch.commit();
+  }
+  return count;
+}
+
+// ---------- Recurring Rules ----------
+export async function saveRecurringRule(tripId, ruleInput, { generateMode = 'due' } = {}) {
+  if (!state.user || !tripId) throw new Error('Keine aktive Reise');
+  const id = ruleInput.id || generateId('rec');
+  const now = Date.now();
+  const payload = {
+    title: String(ruleInput.title || '').trim().slice(0, 140),
+    amount: Number(ruleInput.amount),
+    currency: String(ruleInput.currency || 'EUR').toUpperCase().slice(0, 3),
+    categoryId: ruleInput.categoryId || 'andere',
+    countryCode: String(ruleInput.countryCode || '').toUpperCase().slice(0, 2),
+    countryName: String(ruleInput.countryName || '').slice(0, 80),
+    paymentMethod: String(ruleInput.paymentMethod || '').slice(0, 60),
+    note: String(ruleInput.note || '').slice(0, 1000),
+    isPreTrip: Boolean(ruleInput.isPreTrip),
+    frequency: ['daily', 'weekly', 'monthly'].includes(ruleInput.frequency) ? ruleInput.frequency : 'monthly',
+    interval: Math.max(1, Math.min(12, Number(ruleInput.interval) || 1)),
+    startDate: ruleInput.startDate || todayISO(),
+    endDate: ruleInput.endDate || '',
+    maxOccurrences: Number(ruleInput.maxOccurrences) > 0 ? Math.min(365, Number(ruleInput.maxOccurrences)) : 0,
+    dayOfMonth: Number(ruleInput.dayOfMonth) > 0 ? Math.min(31, Number(ruleInput.dayOfMonth)) : 1,
+    generatedDates: Array.isArray(ruleInput.generatedDates) ? ruleInput.generatedDates : [],
+    active: ruleInput.active !== false,
+    createdBy: ruleInput.createdBy || state.user.uid,
+    createdAt: ruleInput.createdAt || now,
+    updatedAt: now
+  };
+
+  await setDoc(doc(db, 'trips', tripId, 'recurring', id), payload);
+  const generatedCount = await materializeRecurringRule(tripId, { id, ...payload }, generateMode);
+  return { id, generatedCount };
+}
+
+export async function materializeRecurringRule(tripId, rule, mode = 'due') {
+  if (!rule.active) return 0;
+  const upTo = mode === 'all' ? null : todayISO();
+  const targetDates = computeRecurringDates(rule, upTo);
+  const already = new Set(rule.generatedDates || []);
+  const pending = targetDates.filter(d => !already.has(d));
+  if (!pending.length) return 0;
+
+  let created = 0;
+  const newGenerated = [...already];
+  for (const d of pending) {
+    const fx = await getExchangeRateToEur(rule.currency, d);
+    const amountEur = Number((rule.amount * fx.rateToEur).toFixed(2));
+    const expId = `rec_${rule.id}_${d.replace(/-/g, '')}`;
+    await setDoc(doc(db, 'trips', tripId, 'expenses', expId), {
+      title: rule.title,
+      amount: rule.amount,
+      currency: rule.currency,
+      amountEur,
+      exchangeRateToEur: fx.rateToEur,
+      rateDate: fx.rateDate,
+      rateManualOverride: false,
+      categoryId: rule.categoryId,
+      countryCode: rule.countryCode || '',
+      countryName: rule.countryName || '',
+      date: d,
+      endDate: d,
+      spreadDays: 1,
+      isPreTrip: Boolean(rule.isPreTrip || d > todayISO()),
+      paymentMethod: rule.paymentMethod || '',
+      note: rule.note || '',
+      recurringId: rule.id,
+      createdBy: rule.createdBy || state.user.uid,
+      createdByName: state.user?.displayName || state.user?.email || '',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+    newGenerated.push(d);
+    created++;
+  }
+
+  await updateDoc(doc(db, 'trips', tripId, 'recurring', rule.id), {
+    generatedDates: newGenerated,
+    updatedAt: Date.now()
+  });
+  return created;
+}
+
+export async function deleteRecurringRule(tripId, ruleId) {
+  if (!state.user || !tripId || !ruleId) return;
+  await deleteDoc(doc(db, 'trips', tripId, 'recurring', ruleId));
+}
+
+// ---------- Autocomplete (NUR Titel + Kategorie!) ----------
+export function getTitleSuggestions(queryText, limit = 6) {
+  const q = String(queryText || '').trim().toLowerCase();
+  if (!q) return [];
+  const stats = new Map();
+  for (const e of state.expenses) {
+    const title = (e.title || '').trim();
+    if (!title) continue;
+    const key = title.toLowerCase();
+    const existing = stats.get(key);
+    if (!existing) {
+      stats.set(key, {
+        title,
+        categoryId: e.categoryId || 'andere',
+        count: 1,
+        lastUsed: e.createdAt || 0
+      });
+    } else {
+      existing.count += 1;
+      if ((e.createdAt || 0) >= existing.lastUsed) {
+        existing.lastUsed = e.createdAt || 0;
+        existing.categoryId = e.categoryId || existing.categoryId;
+      }
+    }
+  }
+  const matches = [...stats.values()].filter(item => item.title.toLowerCase().includes(q));
+  matches.sort((a, b) => {
+    const aStarts = a.title.toLowerCase().startsWith(q) ? 1 : 0;
+    const bStarts = b.title.toLowerCase().startsWith(q) ? 1 : 0;
+    if (aStarts !== bStarts) return bStarts - aStarts;
+    if (b.count !== a.count) return b.count - a.count;
+    return b.lastUsed - a.lastUsed;
+  });
+  return matches.slice(0, limit).map(({ title, categoryId }) => ({ title, categoryId }));
+}
