@@ -17,6 +17,7 @@ import {
   registerWithEmail,
   logout,
   manualSync,
+  resetOfflineCache,
   getActiveTrip,
   selectTrip,
   createTrip,
@@ -1324,12 +1325,19 @@ function renderSettings() {
       <div style="font-size:13px;color:var(--text-secondary);margin-bottom:10px;">
         Status: <strong>${state.isOnline ? 'Online' : 'Offline'}</strong> · Letzter Sync: <strong>${state.lastSyncAt ? formatTimeDE(state.lastSyncAt) + ' Uhr' : 'noch nie'}</strong>
       </div>
-      <button type="button" class="btn btn-secondary btn-sm" id="settingsSyncBtn">↻ Jetzt synchronisieren</button>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="settingsSyncBtn">↻ Jetzt synchronisieren</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="resetCacheBtn">🧹 Offline-Cache reparieren</button>
+      </div>
     </div>
   `;
 
   el.querySelector('#logoutBtn').addEventListener('click', () => logout());
   el.querySelector('#settingsSyncBtn').addEventListener('click', () => manualSync());
+  el.querySelector('#resetCacheBtn').addEventListener('click', async () => {
+    if (!confirm('Lokalen Offline-Cache zurücksetzen und neu laden? (Cloud-Daten bleiben vollständig erhalten.)')) return;
+    await resetOfflineCache();
+  });
 
   el.querySelector('#joinTripForm').addEventListener('submit', async (e) => {
     e.preventDefault();

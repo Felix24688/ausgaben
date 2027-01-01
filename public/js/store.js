@@ -1,6 +1,6 @@
 // Zentraler State-, Auth-, Firestore- & Offline-Sync-Store für WOrLdBEReiser Ausgaben
 
-import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
 import {
   getAuth,
   GoogleAuthProvider,
@@ -12,11 +12,13 @@ import {
   updateProfile,
   signOut,
   onAuthStateChanged
-} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
+} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
 import {
   initializeFirestore,
   persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
+  terminate,
+  clearIndexedDbPersistence,
   doc,
   getDoc,
   setDoc,
@@ -30,7 +32,7 @@ import {
   waitForPendingWrites,
   enableNetwork,
   arrayUnion
-} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js';
+} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
 
 import { FIREBASE_CONFIG } from './firebase-config.js';
 import { DEFAULT_CATEGORIES, DEFAULT_PAYMENT_METHODS } from './constants.js';
@@ -46,14 +48,35 @@ export const auth = getAuth(app);
 let db;
 try {
   db = initializeFirestore(app, {
-    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+    localCache: persistentLocalCache()
   });
 } catch {
   db = initializeFirestore(app, {
-    localCache: persistentLocalCache()
+    localCache: memoryLocalCache()
   });
 }
 export { db };
+
+export async function resetOfflineCache() {
+  try {
+    cleanupListeners();
+    await terminate(db);
+    await clearIndexedDbPersistence(db);
+  } catch (err) {
+    console.warn('clearIndexedDbPersistence warning:', err);
+  }
+  if (typeof indexedDB !== 'undefined' && indexedDB.databases) {
+    try {
+      const dbs = await indexedDB.databases();
+      for (const info of dbs) {
+        if (info.name && info.name.includes('firestore')) {
+          indexedDB.deleteDatabase(info.name);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  window.location.reload();
+}
 
 const listeners = new Set();
 let unsubTrips = null;
