@@ -46,24 +46,44 @@ const app = initializeApp(FIREBASE_CONFIG);
 export const auth = getAuth(app);
 
 let db;
-try {
-  db = initializeFirestore(app, {
-    localCache: persistentLocalCache()
-  });
-} catch {
-  db = initializeFirestore(app, {
-    localCache: memoryLocalCache()
-  });
-}
+db = initializeFirestore(app, {
+  localCache: memoryLocalCache()
+});
 export { db };
+
+const SNAPSHOT_CACHE_KEY = 'wb_ausgaben_snapshot_v1';
+
+function saveLocalSnapshot() {
+  if (!state.user) return;
+  try {
+    localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify({
+      uid: state.user.uid,
+      trips: state.trips,
+      activeTripId: state.activeTripId,
+      expenses: state.expenses,
+      recurring: state.recurring,
+      savedAt: Date.now()
+    }));
+  } catch { /* ignore quota */ }
+}
+
+function loadLocalSnapshot(uid) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SNAPSHOT_CACHE_KEY) || 'null');
+    if (raw && raw.uid === uid && Array.isArray(raw.trips)) {
+      return raw;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
 
 export async function resetOfflineCache() {
   try {
     cleanupListeners();
+    localStorage.removeItem(SNAPSHOT_CACHE_KEY);
     await terminate(db);
-    await clearIndexedDbPersistence(db);
   } catch (err) {
-    console.warn('clearIndexedDbPersistence warning:', err);
+    console.warn('terminate warning:', err);
   }
   if (typeof indexedDB !== 'undefined' && indexedDB.databases) {
     try {
@@ -287,6 +307,14 @@ function cleanupListeners() {
 
 function listenTrips(uid) {
   if (unsubTrips) unsubTrips();
+  const cached = loadLocalSnapshot(uid);
+  if (cached && cached.trips.length && !state.trips.length) {
+    state.trips = cached.trips;
+    state.activeTripId = cached.activeTripId || cached.trips[0].id;
+    state.expenses = Array.isArray(cached.expenses) ? cached.expenses : [];
+    state.recurring = Array.isArray(cached.recurring) ? cached.recurring : [];
+    emit();
+  }
   const q = query(collection(db, 'trips'), where('memberIds', 'array-contains', uid));
   unsubTrips = onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
     state.hasPendingWrites = snap.metadata.hasPendingWrites;
@@ -311,6 +339,7 @@ function listenTrips(uid) {
       state.expenses = [];
       state.recurring = [];
     }
+    saveLocalSnapshot();
     emit();
   }, (err) => {
     console.error('Trips listener error:', err);
@@ -332,6 +361,7 @@ function listenActiveTripData(tripId) {
       const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       items.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || 0) - (a.createdAt || 0));
       state.expenses = items;
+      saveLocalSnapshot();
       emit();
     },
     (err) => console.error('Expenses listener error:', err)
@@ -344,6 +374,7 @@ function listenActiveTripData(tripId) {
       const rules = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       rules.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       state.recurring = rules;
+      saveLocalSnapshot();
       emit();
     },
     (err) => console.error('Recurring listener error:', err)
