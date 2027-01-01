@@ -470,7 +470,7 @@ export function getSpreadGroupRange(spreadGroupId) {
 }
 
 // ---------- Expense CRUD ----------
-async function commitOpsInChunks(ops, chunkSize = 400) {
+async function commitOpsInChunks(ops, chunkSize = 8) {
   for (let i = 0; i < ops.length; i += chunkSize) {
     const batch = writeBatch(db);
     for (const op of ops.slice(i, i + chunkSize)) {
@@ -539,24 +539,24 @@ export async function saveExpense(tripId, expenseInput) {
 
   // Fall 1: Auf mehrere Tage verteilen (neu ODER bestehenden Eintrag nachträglich verteilen/ändern)
   if (dayList.length > 1) {
-    const spreadGroupId = oldGroupId || generateId('grp');
+    // Frische Gruppen-ID, damit keine delete+set-Kollision auf derselben Doc-ID entsteht
+    const spreadGroupId = generateId('grp');
     const n = dayList.length;
     const baseDailyAmt = Math.floor((totalAmount / n) * 100) / 100;
     const baseDailyEur = Math.floor((safeTotalEur / n) * 100) / 100;
     const remAmt = Number((totalAmount - baseDailyAmt * n).toFixed(2));
     const remEur = Number((safeTotalEur - baseDailyEur * n).toFixed(2));
 
-    const ops = [];
-
-    // Vorherige Einträge entfernen (alte Gruppe oder einzelner Originaleintrag)
+    const deleteOps = [];
     if (oldGroupId) {
       for (const old of state.expenses.filter(e => e.spreadGroupId === oldGroupId)) {
-        ops.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', old.id) });
+        deleteOps.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', old.id) });
       }
     } else if (expenseInput.id) {
-      ops.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', expenseInput.id) });
+      deleteOps.push({ type: 'delete', ref: doc(db, 'trips', tripId, 'expenses', expenseInput.id) });
     }
 
+    const createOps = [];
     let firstCreated = null;
     for (let i = 0; i < n; i++) {
       const isLast = i === n - 1;
@@ -577,10 +577,14 @@ export async function saveExpense(tripId, expenseInput) {
         spreadDayIndex: i + 1,
         createdAt: safeCreatedAt + i
       };
-      ops.push({ type: 'set', ref: doc(db, 'trips', tripId, 'expenses', id), data: payload });
+      createOps.push({ type: 'set', ref: doc(db, 'trips', tripId, 'expenses', id), data: payload });
       if (!firstCreated) firstCreated = { id, ...payload };
     }
-    await commitOpsInChunks(ops, 400);
+    // Erst neue Tageseinträge schreiben, dann alte entfernen (sicher gegen Datenverlust!)
+    await commitOpsInChunks(createOps, 8);
+    if (deleteOps.length) {
+      await commitOpsInChunks(deleteOps, 8);
+    }
     return { ...firstCreated, createdCount: n, wasSpread: true };
   }
 
