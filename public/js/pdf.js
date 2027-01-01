@@ -164,6 +164,13 @@ export function exportInfographicPdf(trip, expenses, enabledWidgets = null) {
     sections.push(`<div class="card"><h2>Top 5 Einzelausgaben</h2>${rows}</div>`);
   }
 
+  if (w.has('topKeywords') && stats.topKeywords && stats.topKeywords.length) {
+    const chips = stats.topKeywords.slice(0, 14).map(k =>
+      `<span class="kw-chip"><strong>${escapeHtml(k.keyword)}</strong> <small>${k.count}× · ${escapeHtml(formatMoney(k.totalEur, 'EUR', 0))}</small></span>`
+    ).join(' ');
+    sections.push(`<div class="card"><h2>Top Schlagworte</h2><div class="kw-wrap">${chips}</div></div>`);
+  }
+
   if (w.has('frequentItems') && stats.frequentItems.length) {
     const rows = stats.frequentItems.slice(0, 6).map(it => `<div class="simple-row">
       <span>${escapeHtml(it.title)} <small>(${it.count}× · Ø ${escapeHtml(formatMoney(it.totalEur / it.count, 'EUR'))})</small></span>
@@ -254,6 +261,8 @@ export function exportInfographicPdf(trip, expenses, enabledWidgets = null) {
     .cat-val, .country-val { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
     .simple-row { display: flex; justify-content: space-between; font-size: 11.5px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
     .simple-row:last-child { border-bottom: 0; }
+    .kw-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+    .kw-chip { display: inline-flex; align-items: center; gap: 4px; background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.3); border-radius: 999px; padding: 3px 9px; font-size: 11px; color: #f7f8fa; }
     small { color: #8d99ad; font-weight: 400; }
     .muted { color: #8d99ad; font-size: 12px; }
     .highlights { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }

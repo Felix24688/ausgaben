@@ -95,6 +95,7 @@ const DEFAULT_STATS_WIDGETS = [
   'dailyTrend',
   'weekday',
   'countries',
+  'topKeywords',
   'topExpenses',
   'payments'
 ];

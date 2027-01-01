@@ -171,6 +171,7 @@ export function computeTripStats(trip, expenses) {
     ? dailySeries.reduce((max, cur) => (cur.amount > max.amount ? cur : max), dailySeries[0])
     : null;
   const mostFrequentTitle = frequentItems[0] || null;
+  const topKeywords = extractTopKeywords(expenses, 18);
 
   return {
     totalEur,
@@ -197,10 +198,166 @@ export function computeTripStats(trip, expenses) {
     currencies,
     members,
     frequentItems,
+    topKeywords,
     dailySeries,
     topDay,
     mostFrequentTitle
   };
+}
+
+// Mehrwort-Begriffe, die als EIN Schlagwort gezählt werden (längste zuerst!)
+const MULTI_WORD_PHRASES = [
+  { pattern: /\bbubble\s*teas?\b/gi, label: 'Bubble Tea' },
+  { pattern: /\bmilk\s*teas?\b/gi, label: 'Milk Tea' },
+  { pattern: /\bmatcha\s*lattes?\b/gi, label: 'Matcha Latte' },
+  { pattern: /\biced\s*coffees?\b/gi, label: 'Iced Coffee' },
+  { pattern: /\biced\s*lattes?\b/gi, label: 'Iced Latte' },
+  { pattern: /\bcold\s*brews?\b/gi, label: 'Cold Brew' },
+  { pattern: /\bflat\s*whites?\b/gi, label: 'Flat White' },
+  { pattern: /\bice\s*creams?\b/gi, label: 'Ice Cream' },
+  { pattern: /\bsoft\s*serves?\b/gi, label: 'Soft Serve' },
+  { pattern: /\bstreet\s*food\b/gi, label: 'Street Food' },
+  { pattern: /\bnight\s*markets?\b/gi, label: 'Night Market' },
+  { pattern: /\bpad\s*thai\b/gi, label: 'Pad Thai' },
+  { pattern: /\bgreen\s*curry\b/gi, label: 'Green Curry' },
+  { pattern: /\bred\s*curry\b/gi, label: 'Red Curry' },
+  { pattern: /\bmassaman\s*curry\b/gi, label: 'Massaman Curry' },
+  { pattern: /\bkatsu\s*curry\b/gi, label: 'Katsu Curry' },
+  { pattern: /\btom\s*yum\b/gi, label: 'Tom Yum' },
+  { pattern: /\bfried\s*rice\b/gi, label: 'Fried Rice' },
+  { pattern: /\bfried\s*chicken\b/gi, label: 'Fried Chicken' },
+  { pattern: /\bspring\s*rolls?\b/gi, label: 'Spring Rolls' },
+  { pattern: /\bbanh\s*mi\b/gi, label: 'Bánh Mì' },
+  { pattern: /\bdim\s*sum\b/gi, label: 'Dim Sum' },
+  { pattern: /\bhot\s*pot\b/gi, label: 'Hot Pot' },
+  { pattern: /\bpho\s*bo\b/gi, label: 'Phở Bò' },
+  { pattern: /\bbun\s*cha\b/gi, label: 'Bún Chả' },
+  { pattern: /\bnasi\s*goreng\b/gi, label: 'Nasi Goreng' },
+  { pattern: /\bmie\s*goreng\b/gi, label: 'Mie Goreng' },
+  { pattern: /\broti\s*canai\b/gi, label: 'Roti Canai' },
+  { pattern: /\b7[\s-]*eleven\b/gi, label: '7-Eleven' },
+  { pattern: /\bfamily\s*mart\b/gi, label: 'FamilyMart' },
+  { pattern: /\bdon\s*quijote\b/gi, label: 'Don Quijote' },
+  { pattern: /\btuk[\s-]*tuk\b/gi, label: 'Tuk-Tuk' },
+  { pattern: /\be[\s-]*sim\b/gi, label: 'eSIM' },
+  { pattern: /\bsim[\s-]*karte\b/gi, label: 'SIM-Karte' },
+  { pattern: /\bpower\s*bank\b/gi, label: 'Powerbank' },
+  { pattern: /\bu[\s-]*bahn\b/gi, label: 'U-Bahn' },
+  { pattern: /\bs[\s-]*bahn\b/gi, label: 'S-Bahn' },
+  { pattern: /\bhappy\s*hour\b/gi, label: 'Happy Hour' },
+  { pattern: /\bcraft\s*beers?\b/gi, label: 'Craft Beer' },
+  { pattern: /\broom\s*service\b/gi, label: 'Room Service' },
+  { pattern: /\bcity\s*pass\b/gi, label: 'City Pass' },
+  { pattern: /\bair\s*bnb\b/gi, label: 'Airbnb' },
+  { pattern: /\bfresh\s*juices?\b/gi, label: 'Fresh Juice' },
+  { pattern: /\bcoconut\s*water\b/gi, label: 'Coconut Water' },
+  { pattern: /\bapple\s*pay\b/gi, label: 'Apple Pay' },
+  { pattern: /\bgoogle\s*pay\b/gi, label: 'Google Pay' }
+];
+
+const KEYWORD_STOPWORDS = new Set([
+  'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einem', 'einen', 'einer', 'eines',
+  'und', 'oder', 'aber', 'mit', 'bei', 'von', 'vom', 'für', 'fuer', 'zum', 'zur', 'ins', 'im',
+  'in', 'an', 'am', 'auf', 'aus', 'nach', 'vor', 'über', 'ueber', 'unter', 'bis', 'durch',
+  'um', 'pro', 'per', 'als', 'wie', 'auch', 'noch', 'nur', 'sehr', 'mal', 'stück', 'stueck',
+  'stk', 'einmal', 'zweimal', 'zwei', 'drei', 'vier', 'fünf', 'fuenf', 'sechs', 'sieben',
+  'acht', 'neun', 'zehn', 'kleine', 'kleiner', 'kleines', 'große', 'grosse', 'großer',
+  'grosser', 'großes', 'grosses', 'plus', 'ohne', 'zum', 'zur', 'the', 'and', 'for', 'from',
+  'with', 'into', 'our', 'new', 'day', 'days', 'tag', 'tage', 'tagen', 'ca', 'inkl', 'eur',
+  'usd', 'thb', 'vnd', 'idr', 'jpy', 'cny', 'myr', 'sgd', 'php', 'krw', 'twd', 'hkd', 'gbp',
+  'chf', 'aud', 'nzd', 'bezahlt', 'kauf', 'gekauft', 'ausgabe', 'rechnung'
+]);
+
+const SINGULAR_NORMALIZATION = {
+  biere: 'Bier',
+  bieren: 'Bier',
+  bierchen: 'Bier',
+  kaffees: 'Kaffee',
+  coffees: 'Coffee',
+  teas: 'Tea',
+  drinks: 'Drink',
+  cocktails: 'Cocktail',
+  snacks: 'Snack',
+  hotels: 'Hotel',
+  hostels: 'Hostel',
+  flüge: 'Flug',
+  fluege: 'Flug',
+  flügen: 'Flug',
+  touren: 'Tour',
+  massagen: 'Massage',
+  taxis: 'Taxi',
+  busse: 'Bus',
+  züge: 'Zug',
+  zuege: 'Zug',
+  fähren: 'Fähre',
+  tempel: 'Tempel',
+  museen: 'Museum',
+  tickets: 'Ticket',
+  wassern: 'Wasser',
+  eintritte: 'Eintritt'
+};
+
+export function extractKeywordsFromTitle(rawTitle) {
+  let text = String(rawTitle || '').trim();
+  if (!text) return [];
+  const found = [];
+
+  // 1. Mehrwort-Begriffe zuerst herausziehen & mit Platzhalter entfernen
+  for (const phrase of MULTI_WORD_PHRASES) {
+    const matches = text.match(phrase.pattern);
+    if (matches && matches.length) {
+      found.push(phrase.label);
+      text = text.replace(phrase.pattern, ' ');
+    }
+  }
+
+  // 2. Übrige Einzelwörter bereinigen
+  const tokens = text
+    .replace(/[^\p{L}\p{N}-]+/gu, ' ')
+    .split(/\s+/)
+    .map(t => t.replace(/^-+|-+$/g, ''))
+    .filter(t => t.length >= 3 && !/^\d+$/.test(t));
+
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    if (KEYWORD_STOPWORDS.has(lower)) continue;
+    const normalized = SINGULAR_NORMALIZATION[lower]
+      || (tok.charAt(0).toUpperCase() + tok.slice(1));
+    found.push(normalized);
+  }
+
+  // Pro Eintrag jedes Schlagwort höchstens einmal zählen
+  const seen = new Set();
+  const unique = [];
+  for (const kw of found) {
+    const k = kw.toLowerCase();
+    if (!seen.has(k)) {
+      seen.add(k);
+      unique.push(kw);
+    }
+  }
+  return unique;
+}
+
+export function extractTopKeywords(expenses, limit = 18) {
+  const map = new Map();
+  for (const e of expenses) {
+    const eur = Number(e.amountEur) || 0;
+    const kws = extractKeywordsFromTitle(e.title);
+    for (const kw of kws) {
+      const key = kw.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, { key, keyword: kw, count: 0, totalEur: 0, expenseIds: [] });
+      }
+      const entry = map.get(key);
+      entry.count += 1;
+      entry.totalEur += eur;
+      entry.expenseIds.push(e.id);
+    }
+  }
+  return [...map.values()]
+    .sort((a, b) => b.count - a.count || b.totalEur - a.totalEur)
+    .slice(0, limit);
 }
 
 export function renderDonutSvg(categories, totalEur, { size = 210, stroke = 28 } = {}) {

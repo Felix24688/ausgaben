@@ -67,6 +67,7 @@ const ui = {
   selectedStatCat: null,
   selectedStatCountry: null,
   selectedStatDay: null,
+  selectedStatKeyword: null,
   authMode: 'login', // login | register
   detectedGeo: null,
   pendingJoinCode: new URLSearchParams(window.location.search).get('join') || ''
@@ -93,6 +94,7 @@ const STATS_WIDGET_DEFS = [
   { id: 'weekday', label: 'Wochentags-Analyse (Mo–So)' },
   { id: 'countries', label: 'Statistik pro Land' },
   { id: 'currencies', label: 'Währungen & Beträge' },
+  { id: 'topKeywords', label: 'Top Schlagworte (z. B. Bier, Bubble Tea)' },
   { id: 'topExpenses', label: 'Top 5 Einzelausgaben' },
   { id: 'frequentItems', label: 'Häufigste Einträge (z. B. Mixue)' },
   { id: 'preTripBreakdown', label: 'Vorab / Forecast-Aufschlüsselung' },
@@ -940,6 +942,41 @@ function renderStats() {
     </div>`);
   }
 
+  if (w.has('topKeywords')) {
+    const kws = stats.topKeywords || [];
+    const maxKwCount = kws[0]?.count || 1;
+    let kwDrillHtml = '';
+    if (ui.selectedStatKeyword) {
+      const selectedKw = kws.find(k => k.key === ui.selectedStatKeyword);
+      if (selectedKw) {
+        const idSet = new Set(selectedKw.expenseIds);
+        const items = scopedExpenses.filter(e => idSet.has(e.id)).slice(0, 15);
+        kwDrillHtml = `<div class="drilldown-box">
+          <div class="drilldown-head"><span>#${escapeHtml(selectedKw.keyword)} (${selectedKw.count}× · ${escapeHtml(formatMoney(selectedKw.totalEur, 'EUR'))})</span><button type="button" class="btn btn-secondary btn-sm" id="closeKwDrill">Schließen</button></div>
+          ${items.map(e => renderExpenseRowHtml(e, catMap, { showDate: true })).join('')}
+        </div>`;
+      }
+    }
+    const kwChips = kws.map(k => {
+      const ratio = k.count / maxKwCount;
+      const isHot = ratio >= 0.65;
+      const isActive = ui.selectedStatKeyword === k.key;
+      return `<button type="button" class="kw-tag ${isHot ? 'hot' : ''} ${isActive ? 'active' : ''}" data-stat-kw="${escapeHtml(k.key)}">
+        <span>${escapeHtml(k.keyword)}</span>
+        <span class="kw-count">${k.count}×</span>
+        <small>${escapeHtml(formatMoney(k.totalEur, 'EUR', 0))}</small>
+      </button>`;
+    }).join('');
+    cards.push(`<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Top Schlagworte</h2>
+        <span class="card-sub">Antippen für Einträge</span>
+      </div>
+      ${kws.length ? `<div class="kw-cloud">${kwChips}</div>` : '<div class="chart-empty">Noch keine Schlagworte erkannt.</div>'}
+      ${kwDrillHtml}
+    </div>`);
+  }
+
   if (w.has('members')) {
     cards.push(`<div class="card">
       <div class="card-header">
@@ -973,12 +1010,22 @@ function renderStats() {
   el.querySelector('#customizeStatsBtn')?.addEventListener('click', openStatsCustomizeModal);
   el.querySelector('#customizeStatsEmptyBtn')?.addEventListener('click', openStatsCustomizeModal);
 
+  el.querySelectorAll('[data-stat-kw]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const k = btn.dataset.statKw;
+      ui.selectedStatKeyword = ui.selectedStatKeyword === k ? null : k;
+      renderStats();
+    });
+  });
+  el.querySelector('#closeKwDrill')?.addEventListener('click', () => { ui.selectedStatKeyword = null; renderStats(); });
+
   el.querySelectorAll('[data-stf]').forEach(btn => {
     btn.addEventListener('click', () => {
       ui.statsTimeframe = btn.dataset.stf;
       ui.selectedStatCat = null;
       ui.selectedStatCountry = null;
       ui.selectedStatDay = null;
+      ui.selectedStatKeyword = null;
       renderStats();
     });
   });

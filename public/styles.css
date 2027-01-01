@@ -1151,3 +1151,51 @@ button { cursor: pointer; }
   padding: 10px 12px 4px;
   margin-bottom: 12px;
 }
+
+/* ========== Top Schlagworte Cloud ========== */
+.kw-cloud {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.kw-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  transition: all 0.15s;
+}
+.kw-tag:hover {
+  border-color: var(--accent-sky);
+  background: var(--accent-sky-soft);
+}
+.kw-tag.hot {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.11);
+}
+.kw-tag.active {
+  border-color: var(--brand-sand);
+  background: var(--brand-sand);
+  color: #0b1019;
+}
+.kw-tag.active .kw-count,
+.kw-tag.active small {
+  color: #0b1019;
+  opacity: 0.8;
+}
+.kw-count {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-sky);
+}
+.kw-tag small {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
