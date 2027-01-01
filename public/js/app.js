@@ -1333,12 +1333,18 @@ function renderSettings() {
     </div>
   `).join('') : '';
 
-  const pmHtml = trip ? (trip.paymentMethods || []).map(pm => `
-    <span class="chip" style="display:inline-flex;align-items:center;gap:6px;">
-      ${escapeHtml(pm)}
-      <button type="button" data-del-pm="${escapeHtml(pm)}" style="background:none;border:0;color:var(--accent-red);padding:0;font-weight:700;">×</button>
-    </span>
-  `).join('') : '';
+  const pmList = trip ? (trip.paymentMethods || []) : [];
+  const pmHtml = pmList.map((pm, idx) => `
+    <div class="pm-manage-row" draggable="true" data-pm-idx="${idx}">
+      <span class="pm-drag-handle" title="Ziehen zum Sortieren">☰</span>
+      <span class="pm-label">${escapeHtml(pm)}</span>
+      <div class="pm-actions">
+        <button type="button" class="pm-move-btn" data-pm-move="${idx}" data-pm-dir="-1" ${idx === 0 ? 'disabled' : ''} aria-label="Nach oben" title="Nach oben">↑</button>
+        <button type="button" class="pm-move-btn" data-pm-move="${idx}" data-pm-dir="1" ${idx === pmList.length - 1 ? 'disabled' : ''} aria-label="Nach unten" title="Nach unten">↓</button>
+        <button type="button" class="btn btn-danger btn-sm" data-del-pm="${escapeHtml(pm)}" aria-label="Löschen" title="Löschen">✕</button>
+      </div>
+    </div>
+  `).join('');
 
   const inviteSection = trip ? `
     <div class="card">
@@ -1404,10 +1410,13 @@ function renderSettings() {
 
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">Zahlungsmittel</h2>
+        <div>
+          <h2 class="card-title">Zahlungsmittel</h2>
+          <div class="card-sub">Reihenfolge per ↑ / ↓ oder Ziehen anpassen</div>
+        </div>
       </div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
-        ${pmHtml}
+      <div id="pmListStack" class="list-stack" style="margin-bottom:12px;">
+        ${pmHtml || '<div style="font-size:13px;color:var(--text-muted);">Keine Zahlungsmittel angelegt.</div>'}
       </div>
       <form id="addPmForm" style="display:flex;gap:8px;">
         <input id="newPmInput" type="text" class="search-input" placeholder="Neues Zahlungsmittel (z. B. Wise)" required />
@@ -1549,7 +1558,51 @@ function renderSettings() {
     showToast(`Kategorie „${name}“ angelegt`);
   });
 
-  // Payment methods
+  // Payment methods (Reihenfolge per ↑/↓ & Drag-and-Drop + Löschen/Hinzufügen)
+  const movePaymentMethod = async (fromIdx, toIdx) => {
+    const list = [...(trip.paymentMethods || [])];
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= list.length || toIdx >= list.length || fromIdx === toIdx) return;
+    const [item] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, item);
+    await updateTrip(trip.id, { paymentMethods: list });
+  };
+
+  el.querySelectorAll('[data-pm-move]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.pmMove);
+      const dir = Number(btn.dataset.pmDir);
+      movePaymentMethod(idx, idx + dir);
+    });
+  });
+
+  let dragFromIdx = null;
+  el.querySelectorAll('.pm-manage-row').forEach(row => {
+    row.addEventListener('dragstart', (e) => {
+      dragFromIdx = Number(row.dataset.pmIdx);
+      row.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+    });
+    row.addEventListener('dragend', () => {
+      dragFromIdx = null;
+      row.classList.remove('dragging');
+      el.querySelectorAll('.pm-manage-row.drag-over').forEach(r => r.classList.remove('drag-over'));
+    });
+    row.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      row.classList.add('drag-over');
+    });
+    row.addEventListener('dragleave', () => row.classList.remove('drag-over'));
+    row.addEventListener('drop', (e) => {
+      e.preventDefault();
+      row.classList.remove('drag-over');
+      const toIdx = Number(row.dataset.pmIdx);
+      if (dragFromIdx !== null && dragFromIdx !== toIdx) {
+        movePaymentMethod(dragFromIdx, toIdx);
+      }
+    });
+  });
+
   el.querySelectorAll('[data-del-pm]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const pm = btn.dataset.delPm;
