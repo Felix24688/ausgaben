@@ -1380,3 +1380,89 @@ button { cursor: pointer; }
   border-color: var(--accent-sky);
   background: var(--accent-sky-soft);
 }
+
+/* ========== Prominentes Überschuss / Unterdeckung-Panel ========== */
+.surplus-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+}
+.surplus-panel.pos {
+  border-color: rgba(52, 211, 153, 0.32);
+  background: linear-gradient(135deg, rgba(52, 211, 153, 0.1), rgba(56, 189, 248, 0.04));
+}
+.surplus-panel.neg {
+  border-color: rgba(251, 113, 133, 0.38);
+  background: linear-gradient(135deg, rgba(251, 113, 133, 0.12), rgba(251, 191, 36, 0.04));
+}
+.surplus-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.surplus-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+.surplus-val {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.surplus-pill {
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.surplus-pill.pos { background: var(--accent-green-soft); color: var(--accent-green); }
+.surplus-pill.neg { background: var(--accent-red-soft); color: var(--accent-red); }
+.surplus-scale {
+  position: relative;
+  height: 8px;
+  margin-top: 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.surplus-center-line {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: rgba(255, 255, 255, 0.45);
+  z-index: 2;
+}
+.surplus-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: var(--radius-pill);
+  transition: width 0.35s ease;
+}
+.surplus-fill.pos { background: linear-gradient(90deg, var(--accent-sky), var(--accent-green)); }
+.surplus-fill.neg { background: linear-gradient(270deg, var(--accent-amber), var(--accent-red)); }
+.surplus-sub {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.surplus-sub strong { color: var(--text-secondary); font-weight: 600; }

@@ -127,6 +127,11 @@ export function computeTripStats(trip, expenses) {
     }
   }
 
+  let onTripUpToTodayEur = 0;
+  for (const [d, amt] of byDay.entries()) {
+    if (d <= today) onTripUpToTodayEur += amt;
+  }
+
   // Reisedauer & Tagesbudget
   const start = trip.startDate || today;
   const end = trip.endDate && trip.endDate >= start ? trip.endDate : null;
@@ -139,7 +144,9 @@ export function computeTripStats(trip, expenses) {
   const remainingBudgetEur = budgetEur - totalEur;
   const availableForDailyBudgetEur = Math.max(0, budgetEur - preTripEur);
   const dailyBudgetTargetEur = budgetEur > 0 ? availableForDailyBudgetEur / totalTripDays : 0;
-  const avgDailyOnTripEur = elapsedDays > 0 ? onTripEur / elapsedDays : 0;
+  const plannedBudgetToDateEur = elapsedDays > 0 ? dailyBudgetTargetEur * elapsedDays : 0;
+  const surplusToDateEur = elapsedDays > 0 ? (plannedBudgetToDateEur - onTripUpToTodayEur) : remainingBudgetEur;
+  const avgDailyOnTripEur = elapsedDays > 0 ? onTripUpToTodayEur / elapsedDays : 0;
   const avgDailyTotalEur = elapsedDays > 0 ? totalEur / elapsedDays : 0;
   const remainingDailyAllowanceEur = remainingDays && remainingDays > 0
     ? (budgetEur - totalEur) / remainingDays
@@ -176,12 +183,15 @@ export function computeTripStats(trip, expenses) {
   return {
     totalEur,
     onTripEur,
+    onTripUpToTodayEur,
     preTripEur,
     todayEur,
     budgetEur,
     remainingBudgetEur,
     availableForDailyBudgetEur,
     dailyBudgetTargetEur,
+    plannedBudgetToDateEur,
+    surplusToDateEur,
     avgDailyOnTripEur,
     avgDailyTotalEur,
     remainingDailyAllowanceEur,

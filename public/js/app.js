@@ -406,13 +406,57 @@ function renderOverview() {
   const pctPre = stats.budgetEur > 0 ? Math.min(100 - pctOn, (stats.preTripEur / stats.budgetEur) * 100) : 0;
   const pctOver = isOver ? Math.min(100, (Math.abs(stats.remainingBudgetEur) / stats.budgetEur) * 100) : 0;
 
-  const badgeHtml = w.has('surplus')
-    ? (stats.budgetEur > 0
-        ? (isOver
-            ? `<span class="hero-badge over">▲ ${escapeHtml(formatMoney(Math.abs(stats.remainingBudgetEur), 'EUR', 0))} drüber</span>`
-            : `<span class="hero-badge ok">✓ ${escapeHtml(formatMoney(stats.remainingBudgetEur, 'EUR', 0))} frei</span>`)
-        : `<span class="hero-badge neutral">Kein Budget</span>`)
-    : '';
+  const badgeHtml = stats.budgetEur > 0
+    ? (isOver
+        ? `<span class="hero-badge over">▲ ${escapeHtml(formatMoney(Math.abs(stats.remainingBudgetEur), 'EUR', 0))} über Budget</span>`
+        : `<span class="hero-badge ok">✓ ${Math.max(0, Math.round((stats.remainingBudgetEur / stats.budgetEur) * 100))}% Budget frei</span>`)
+    : `<span class="hero-badge neutral">Kein Budget</span>`;
+
+  // Prominentes Überschuss / Unterdeckung-Panel (mit zentrierter 0€-Waage!)
+  let surplusPanelHtml = '';
+  if (w.has('surplus') && stats.budgetEur > 0) {
+    const isActiveTrip = stats.elapsedDays > 0;
+    const val = isActiveTrip ? stats.surplusToDateEur : stats.remainingBudgetEur;
+    const isPos = val >= 0;
+    const refScale = isActiveTrip
+      ? Math.max(stats.plannedBudgetToDateEur, stats.dailyBudgetTargetEur * 5, Math.abs(val), 1)
+      : Math.max(stats.budgetEur, Math.abs(val), 1);
+    const barHalfPct = Math.min(50, Math.max(3, (Math.abs(val) / refScale) * 50));
+    const titleLabel = isActiveTrip
+      ? (isPos ? 'Überschuss bis heute' : 'Unterdeckung bis heute')
+      : (isPos ? 'Budget-Überschuss (Forecast)' : 'Budget-Unterdeckung (Forecast)');
+    const subLeft = isActiveTrip
+      ? `Soll bis Tag ${stats.elapsedDays}: <strong>${escapeHtml(formatMoney(stats.plannedBudgetToDateEur, 'EUR', 0))}</strong> · Ist vor Ort: <strong>${escapeHtml(formatMoney(stats.onTripUpToTodayEur, 'EUR', 0))}</strong>`
+      : `Gesamtbudget: <strong>${escapeHtml(formatMoney(stats.budgetEur, 'EUR', 0))}</strong> · Verplant: <strong>${escapeHtml(formatMoney(stats.totalEur, 'EUR', 0))}</strong>`;
+    const subRight = isActiveTrip
+      ? `Gesamt frei: <strong class="${isOver ? 'c-red' : 'c-green'}">${escapeHtml(formatMoney(stats.remainingBudgetEur, 'EUR', 0))}</strong>`
+      : (stats.dailyBudgetTargetEur > 0 ? `Ø Tagesbudget: <strong>${escapeHtml(formatMoney(stats.dailyBudgetTargetEur, 'EUR'))}/T</strong>` : '');
+
+    surplusPanelHtml = `
+      <div class="surplus-panel ${isPos ? 'pos' : 'neg'}">
+        <div class="surplus-top">
+          <div>
+            <div class="surplus-kicker">${isPos ? '🟢' : '🔴'} ${titleLabel}</div>
+            <div class="surplus-val ${isPos ? 'c-green' : 'c-red'}">${isPos ? '+' : ''}${escapeHtml(formatMoney(val, 'EUR'))}</div>
+          </div>
+          <div class="surplus-pill ${isPos ? 'pos' : 'neg'}">
+            ${isPos ? 'Im Plan' : 'Über Plan'}
+          </div>
+        </div>
+        <div class="surplus-scale" aria-hidden="true">
+          <div class="surplus-center-line"></div>
+          ${isPos
+            ? `<div class="surplus-fill pos" style="left:50%;width:${barHalfPct}%"></div>`
+            : `<div class="surplus-fill neg" style="right:50%;width:${barHalfPct}%"></div>`
+          }
+        </div>
+        <div class="surplus-sub">
+          <span>${subLeft}</span>
+          ${subRight ? `<span>${subRight}</span>` : ''}
+        </div>
+      </div>
+    `;
+  }
 
   // Tagesbudget Rest vs. Original Ladebalken
   let dailyMeterHtml = '';
@@ -578,6 +622,7 @@ function renderOverview() {
         </div>
       </div>
 
+      ${surplusPanelHtml}
       ${dailyMeterHtml}
 
       ${w.has('budgetBar') && stats.budgetEur > 0 ? `

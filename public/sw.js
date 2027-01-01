@@ -1,5 +1,5 @@
 // WOrLdBEReiser Ausgaben Service Worker – App-Shell Offline Caching
-const CACHE_NAME = 'wb-ausgaben-v13';
+const CACHE_NAME = 'wb-ausgaben-v14';
 const APP_SHELL = [
   '/',
   '/index.html',
