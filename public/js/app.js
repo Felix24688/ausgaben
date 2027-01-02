@@ -13,6 +13,7 @@ import {
   subscribe,
   initAuth,
   loginWithGoogle,
+  authorizeGoogleDrive,
   loginWithEmail,
   registerWithEmail,
   logout,
@@ -58,6 +59,21 @@ import {
 } from './charts.js';
 import { buildTripCsv, downloadCsv, mapCsvRowsToExpenses, parseCsvText } from './csv.js';
 import { exportInfographicPdf } from './pdf.js';
+import {
+  DRIVE_FREQUENCIES,
+  buildDriveFilename,
+  consumePendingDriveRedirectAction,
+  disconnectDriveBackup,
+  formatDriveDateTimeDE,
+  formatNextDueDE,
+  getDriveBackupConfig,
+  getDriveSessionToken,
+  getFrequencyInfo,
+  isDriveBackupDue,
+  normalizeFolderPath,
+  performDriveBackup,
+  saveDriveBackupConfig
+} from './gdrive-export.js';
 
 // ---------- UI State ----------
 const ui = {
@@ -71,7 +87,10 @@ const ui = {
   selectedStatKeyword: null,
   authMode: 'login', // login | register
   detectedGeo: null,
-  pendingJoinCode: new URLSearchParams(window.location.search).get('join') || ''
+  pendingJoinCode: new URLSearchParams(window.location.search).get('join') || '',
+  driveBannerDismissed: false,
+  driveExportRunning: false,
+  driveAutoCheckedTripId: ''
 };
 
 const HERO_WIDGET_DEFS = [
@@ -1159,9 +1178,16 @@ function renderStats() {
 
     ${cards.length ? cards.join('\n') : `<div class="card empty-state"><div class="empty-icon">📊</div><div>Keine Statistiken ausgewählt.</div><button type="button" class="btn btn-primary btn-sm" id="customizeStatsEmptyBtn" style="margin-top:10px;">⚙️ Statistiken auswählen</button></div>`}
 
-    <div class="stats-actions">
-      <button type="button" class="btn btn-primary" id="exportPdfBtn">📄 Export als PDF</button>
-      <button type="button" class="btn btn-secondary" id="exportCsvBtn">📥 Export als CSV</button>
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Export</h2>
+        <span class="card-sub">PDF, CSV &amp; Google Drive</span>
+      </div>
+      <div class="stats-actions" style="margin-top:0;">
+        <button type="button" class="btn btn-primary" id="exportPdfBtn">📄 Export als PDF</button>
+        <button type="button" class="btn btn-secondary" id="exportCsvBtn">📥 Export als CSV</button>
+      </div>
+      ${renderDriveExportCardHtml()}
     </div>
   `;
 
@@ -1198,6 +1224,8 @@ function renderStats() {
     downloadCsv(`worldbereiser-${slug}-${todayISO()}.csv`, csv);
     showToast(`CSV heruntergeladen (${state.expenses.length} Einträge)`);
   });
+
+  bindDriveExportCardEvents(el);
 
   // Interaktives Kategorie-Drill-Down
   el.querySelectorAll('.donut-seg, [data-stat-cat]').forEach(node => {
@@ -1471,9 +1499,9 @@ function renderSettings() {
 
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">CSV Backup &amp; TravelSpend-Import</h2>
+        <h2 class="card-title">Export, Google Drive &amp; Import</h2>
       </div>
-      <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">Exportiere alle Daten im klaren UTF-8 ISO-Format (ideal für Gemini &amp; Excel) oder importiere eine <strong>WOrLdBEReiser-</strong> bzw. <strong>TravelSpend-CSV</strong> direkt in diese Reise.</p>
+      <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">Exportiere alle Daten im klaren UTF-8 ISO-Format (ideal für Gemini &amp; Excel), richte einen automatischen Google-Drive-Export ein oder importiere eine <strong>WOrLdBEReiser-</strong> bzw. <strong>TravelSpend-CSV</strong>.</p>
       <div style="display:flex;flex-wrap:wrap;gap:10px;">
         <button type="button" class="btn btn-primary btn-sm" id="settingsCsvExportBtn">📥 Export als CSV</button>
         <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
@@ -1481,6 +1509,7 @@ function renderSettings() {
           <input type="file" id="csvImportInput" accept=".csv,text/csv" class="hidden" />
         </label>
       </div>
+      ${renderDriveExportCardHtml()}
     </div>
     ` : ''}
 
@@ -1662,6 +1691,8 @@ function renderSettings() {
     showToast(`${count} Ausgaben importiert!`);
     e.target.value = '';
   });
+
+  bindDriveExportCardEvents(el);
 }
 
 function bindCommonActions(root) {
@@ -2355,10 +2386,378 @@ function openRecurringModal(trip) {
   });
 }
 
+// ---------- Google Drive Auto-Export UI, Modal & Automatik ----------
+let _driveAutoTimer = null;
+
+function renderDriveExportCardHtml() {
+  const cfg = getDriveBackupConfig();
+  const freq = getFrequencyInfo(cfg.frequency);
+  const due = isDriveBackupDue(cfg);
+  const running = ui.driveExportRunning;
+
+  if (!cfg.enabled) {
+    return `
+      <div class="drive-export-box">
+        <div class="drive-export-head">
+          <div class="drive-export-title">☁️ Automatischer Google Drive Export</div>
+          <span class="drive-status-pill off">Nicht aktiv</span>
+        </div>
+        <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+          Einmal einrichten (<strong>1× täglich</strong>, <strong>wöchentlich</strong> oder <strong>monatlich</strong>) und alle Reisedaten automatisch als CSV in einen Ordner deiner Wahl auf Google Drive sichern.
+        </p>
+        ${cfg.lastExportAt ? `<div style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px;">Letzter Drive-Export: ${escapeHtml(formatDriveDateTimeDE(cfg.lastExportAt))}</div>` : ''}
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button type="button" class="btn btn-primary btn-sm" data-drive-setup>☁️ Google Drive einrichten</button>
+          ${cfg.lastFolderUrl ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(cfg.lastFolderUrl)}" target="_blank" rel="noopener noreferrer">📂 Ordner öffnen</a>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  const boxCls = due ? 'drive-export-box due' : 'drive-export-box active';
+  const pillCls = due ? 'drive-status-pill due' : 'drive-status-pill ok';
+  const pillText = running ? 'Exportiert…' : (due ? `Fällig · ${freq.short}` : `Aktiv · ${freq.short}`);
+  const modeText = cfg.filenameMode === 'overwrite' ? 'Immer überschreiben' : 'Archiv mit Datum';
+
+  return `
+    <div class="${boxCls}">
+      <div class="drive-export-head">
+        <div class="drive-export-title">☁️ Google Drive Auto-Export</div>
+        <span class="${pillCls}">${escapeHtml(pillText)}</span>
+      </div>
+      <div class="drive-meta-grid">
+        <div class="drive-meta-item" style="grid-column:1 / -1;">
+          <div class="drive-meta-label">Zielpfad in Google Drive</div>
+          <div class="drive-meta-val" title="Meine Ablage / ${escapeHtml(cfg.folderPath)}">Meine Ablage / ${escapeHtml(cfg.folderPath)}</div>
+        </div>
+        <div class="drive-meta-item">
+          <div class="drive-meta-label">Intervall &amp; Modus</div>
+          <div class="drive-meta-val">${escapeHtml(freq.label)} · ${escapeHtml(modeText)}</div>
+        </div>
+        <div class="drive-meta-item">
+          <div class="drive-meta-label">Nächster Export</div>
+          <div class="drive-meta-val">${escapeHtml(formatNextDueDE(cfg))}</div>
+        </div>
+        <div class="drive-meta-item" style="grid-column:1 / -1;">
+          <div class="drive-meta-label">Letzter Export${cfg.connectedEmail ? ` (${escapeHtml(cfg.connectedEmail)})` : ''}</div>
+          <div class="drive-meta-val">
+            ${escapeHtml(formatDriveDateTimeDE(cfg.lastExportAt))}
+            ${cfg.lastFileUrl ? ` · <a href="${escapeHtml(cfg.lastFileUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cfg.lastFileName || 'Datei öffnen')}</a>` : ''}
+          </div>
+        </div>
+      </div>
+      ${cfg.lastError ? `<div class="drive-error-note">⚠️ ${escapeHtml(cfg.lastError)}</div>` : ''}
+      <div style="display:flex;flex-wrap:wrap;gap:8px;">
+        <button type="button" class="btn btn-primary btn-sm" data-drive-run-now ${running ? 'disabled' : ''}>${running ? '⏳ Exportiert…' : '☁️ Jetzt auf Drive sichern'}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-drive-setup>⚙️ Anpassen</button>
+        ${cfg.lastFolderUrl ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(cfg.lastFolderUrl)}" target="_blank" rel="noopener noreferrer">📂 Ordner</a>` : ''}
+      </div>
+    </div>
+  `;
+}
+
+function bindDriveExportCardEvents(root) {
+  root.querySelectorAll('[data-drive-setup]').forEach(btn => {
+    btn.addEventListener('click', () => openDriveBackupModal());
+  });
+  root.querySelectorAll('[data-drive-run-now]').forEach(btn => {
+    btn.addEventListener('click', () => runDriveExportNow({ interactive: true }));
+  });
+}
+
+function renderDriveDueBanner() {
+  const banner = document.getElementById('driveDueBanner');
+  if (!banner) return;
+  const trip = getActiveTrip();
+  const cfg = getDriveBackupConfig();
+  const shouldShow = Boolean(
+    state.user &&
+    trip &&
+    state.isOnline &&
+    cfg.enabled &&
+    isDriveBackupDue(cfg) &&
+    !ui.driveBannerDismissed &&
+    !ui.driveExportRunning
+  );
+
+  if (!shouldShow) {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    return;
+  }
+
+  const freq = getFrequencyInfo(cfg.frequency);
+  banner.classList.remove('hidden');
+  banner.innerHTML = `
+    <div class="drive-due-info">
+      <strong>☁️ Google Drive Auto-Export fällig (${escapeHtml(freq.short)})</strong>
+      <span>Ziel: Meine Ablage / ${escapeHtml(cfg.folderPath)}</span>
+    </div>
+    <div class="drive-due-actions">
+      <button type="button" class="btn btn-primary btn-sm" id="driveBannerRunBtn">Jetzt sichern</button>
+      <button type="button" class="icon-btn" id="driveBannerCloseBtn" aria-label="Schließen" title="Später">✕</button>
+    </div>
+  `;
+  banner.querySelector('#driveBannerRunBtn')?.addEventListener('click', () => {
+    runDriveExportNow({ interactive: true });
+  });
+  banner.querySelector('#driveBannerCloseBtn')?.addEventListener('click', () => {
+    ui.driveBannerDismissed = true;
+    renderDriveDueBanner();
+  });
+}
+
+async function runDriveExportNow({ interactive = true, silent = false } = {}) {
+  if (ui.driveExportRunning) return null;
+  const trip = getActiveTrip();
+  if (!trip) {
+    if (!silent) showToast('Bitte zuerst eine Reise anlegen oder auswählen.');
+    return null;
+  }
+  if (!navigator.onLine) {
+    if (!silent) showToast('Offline – Google Drive Export startet, sobald du wieder online bist.');
+    return null;
+  }
+
+  ui.driveExportRunning = true;
+  renderDriveDueBanner();
+  if (ui.tab === 'stats' || ui.tab === 'settings') renderCurrentView();
+
+  try {
+    let accessToken = getDriveSessionToken();
+    if (!accessToken) {
+      if (!interactive) return null;
+      const authRes = await authorizeGoogleDrive({ pendingAction: 'export' });
+      if (authRes?.redirecting) return null;
+      accessToken = authRes?.accessToken;
+    }
+
+    let result;
+    try {
+      result = await performDriveBackup({ trip, expenses: state.expenses, accessToken });
+    } catch (err) {
+      if ((err?.code === 'DRIVE_AUTH_REQUIRED' || err?.code === 'DRIVE_FORBIDDEN') && interactive) {
+        const retryAuth = await authorizeGoogleDrive({ pendingAction: 'export', forceConsent: true });
+        if (retryAuth?.redirecting) return null;
+        result = await performDriveBackup({ trip, expenses: state.expenses, accessToken: retryAuth.accessToken });
+      } else {
+        throw err;
+      }
+    }
+
+    ui.driveBannerDismissed = false;
+    if (!silent) {
+      showToast(`☁️ Google Drive Export fertig (${result.count} Einträge → ${result.folderPath})`);
+    }
+    return result;
+  } catch (err) {
+    console.error('Google Drive Export Fehler:', err);
+    if (!silent) {
+      showToast(err?.message || 'Google Drive Export fehlgeschlagen');
+    }
+    return null;
+  } finally {
+    ui.driveExportRunning = false;
+    renderDriveDueBanner();
+    if (ui.tab === 'stats' || ui.tab === 'settings') renderCurrentView();
+  }
+}
+
+function scheduleAutoDriveCheck() {
+  if (_driveAutoTimer) clearTimeout(_driveAutoTimer);
+  const trip = getActiveTrip();
+  if (!state.user || !trip || !state.isOnline) {
+    renderDriveDueBanner();
+    return;
+  }
+
+  const delayMs = state.expenses.length > 0 ? 350 : 1400;
+  _driveAutoTimer = setTimeout(async () => {
+    const activeTrip = getActiveTrip();
+    if (!state.user || !activeTrip || !navigator.onLine || ui.driveExportRunning) return;
+
+    const pendingRedirect = consumePendingDriveRedirectAction();
+    if (pendingRedirect && getDriveSessionToken()) {
+      await runDriveExportNow({ interactive: false, silent: false });
+      return;
+    }
+
+    const cfg = getDriveBackupConfig();
+    if (!cfg.enabled || !isDriveBackupDue(cfg)) {
+      renderDriveDueBanner();
+      return;
+    }
+
+    // Wenn bereits ein gültiges Drive-Session-Token vorhanden ist -> komplett automatisch im Hintergrund!
+    if (getDriveSessionToken()) {
+      await runDriveExportNow({ interactive: false, silent: false });
+    } else {
+      // Ohne gültiges 1h-Browser-Token: dezenten 1-Tap-Banner anzeigen
+      renderDriveDueBanner();
+    }
+  }, delayMs);
+}
+
+function openDriveBackupModal() {
+  const trip = getActiveTrip();
+  const cfg = getDriveBackupConfig();
+  let selectedFreq = cfg.frequency || 'weekly';
+  let selectedMode = cfg.filenameMode || 'dated';
+
+  const freqButtonsHtml = DRIVE_FREQUENCIES.map(f => `
+    <button type="button" class="drive-freq-btn ${f.id === selectedFreq ? 'active' : ''}" data-drive-freq="${f.id}">
+      ${escapeHtml(f.label)}
+      <small>${escapeHtml(f.hint)}</small>
+    </button>
+  `).join('');
+
+  const samplePath = normalizeFolderPath(cfg.folderPath) || 'WOrLdBEReiser/Ausgaben';
+  const sampleFile = buildDriveFilename(trip || { name: 'Reise' }, selectedMode, todayISO());
+
+  openModal(`
+    ${modalHeaderHtml('Google Drive Auto-Export')}
+    <form id="driveBackupForm">
+      <div class="toggle-row">
+        <div>
+          <div style="font-size:14px;font-weight:700;">Automatischen Export aktivieren</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">Exportiert alle Einträge der aktiven Reise im gewählten Intervall</div>
+        </div>
+        <input id="driveEnabledToggle" type="checkbox" ${cfg.enabled || !cfg.lastExportAt ? 'checked' : ''} />
+      </div>
+
+      <div class="field">
+        <label>Export-Intervall</label>
+        <div class="drive-freq-grid">
+          ${freqButtonsHtml}
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="driveFolderPathInput">Zielpfad in deiner Google Drive</label>
+        <input id="driveFolderPathInput" type="text" required maxlength="240" placeholder="z. B. WOrLdBEReiser/Ausgaben" value="${escapeHtml(samplePath)}" />
+        <div id="drivePathPreview" class="drive-path-preview">📁 Meine Ablage / ${escapeHtml(samplePath)} / ${escapeHtml(sampleFile)}</div>
+        <div class="drive-path-chips">
+          <button type="button" class="drive-path-chip" data-path-preset="WOrLdBEReiser/Ausgaben">WOrLdBEReiser/Ausgaben</button>
+          <button type="button" class="drive-path-chip" data-path-preset="Backups/WOrLdBEReiser">Backups/WOrLdBEReiser</button>
+          ${trip?.name ? `<button type="button" class="drive-path-chip" data-path-preset="WOrLdBEReiser/${escapeHtml(trip.name.replace(/[\\/]+/g, ' ').trim())}">WOrLdBEReiser/${escapeHtml(trip.name.replace(/[\\/]+/g, ' ').trim())}</button>` : ''}
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="driveFilenameMode">Dateiname / Versionierung</label>
+        <select id="driveFilenameMode">
+          <option value="dated" ${selectedMode === 'dated' ? 'selected' : ''}>Archiv – pro Export neue Datei mit Datum</option>
+          <option value="overwrite" ${selectedMode === 'overwrite' ? 'selected' : ''}>Immer dieselbe aktuelle Datei überschreiben</option>
+        </select>
+      </div>
+
+      <div class="drive-info-note">
+        🔒 <strong>Datenschutz &amp; Ablauf:</strong> Die App nutzt nur die minimale Google-Drive-Berechtigung (<code>drive.file</code>) und erstellt fehlende Unterordner automatisch. Die CSV enthält immer <strong>alle verfügbaren Reisedaten</strong> (ideal auch für Gemini). Sobald das Intervall fällig ist, startet der Export automatisch beim Öffnen der App (falls die Google-Sitzung abgelaufen ist, reicht 1 Tipp im Hinweis-Banner).
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button type="submit" id="driveSaveAndTestBtn" class="btn btn-primary btn-block">☁️ Verbinden, speichern &amp; jetzt testen</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="driveSaveOnlyBtn" class="btn btn-secondary" style="flex:1;">💾 Nur Einstellungen speichern</button>
+          ${cfg.enabled || cfg.connectedEmail ? `<button type="button" id="driveDisconnectBtn" class="btn btn-danger btn-sm">Trennen</button>` : ''}
+        </div>
+      </div>
+    </form>
+  `);
+
+  const pathInput = modalSheet.querySelector('#driveFolderPathInput');
+  const modeSelect = modalSheet.querySelector('#driveFilenameMode');
+  const previewEl = modalSheet.querySelector('#drivePathPreview');
+
+  const updatePreview = () => {
+    const p = normalizeFolderPath(pathInput.value) || 'WOrLdBEReiser/Ausgaben';
+    const fn = buildDriveFilename(trip || { name: 'Reise' }, modeSelect.value, todayISO());
+    previewEl.textContent = `📁 Meine Ablage / ${p} / ${fn}`;
+  };
+
+  modalSheet.querySelectorAll('[data-drive-freq]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      selectedFreq = btn.dataset.driveFreq;
+      modalSheet.querySelectorAll('[data-drive-freq]').forEach(b => b.classList.toggle('active', b.dataset.driveFreq === selectedFreq));
+    });
+  });
+
+  modalSheet.querySelectorAll('[data-path-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      pathInput.value = btn.dataset.pathPreset;
+      updatePreview();
+    });
+  });
+
+  pathInput.addEventListener('input', updatePreview);
+  modeSelect.addEventListener('change', updatePreview);
+
+  const readFormPatch = () => {
+    const cleanPath = normalizeFolderPath(pathInput.value);
+    if (!cleanPath) {
+      showToast('Bitte einen gültigen Ordnerpfad angeben.');
+      return null;
+    }
+    return {
+      enabled: modalSheet.querySelector('#driveEnabledToggle').checked,
+      frequency: selectedFreq,
+      folderPath: cleanPath,
+      filenameMode: modeSelect.value,
+      lastError: ''
+    };
+  };
+
+  modalSheet.querySelector('#driveSaveOnlyBtn').addEventListener('click', () => {
+    const patch = readFormPatch();
+    if (!patch) return;
+    saveDriveBackupConfig(patch);
+    ui.driveBannerDismissed = false;
+    closeModal();
+    renderDriveDueBanner();
+    renderCurrentView();
+    showToast('Google-Drive-Einstellungen gespeichert');
+  });
+
+  modalSheet.querySelector('#driveDisconnectBtn')?.addEventListener('click', () => {
+    if (!confirm('Automatischen Google Drive Export deaktivieren und Verbindung trennen? (Bereits exportierte Dateien auf deiner Drive bleiben erhalten.)')) return;
+    disconnectDriveBackup();
+    ui.driveBannerDismissed = false;
+    closeModal();
+    renderDriveDueBanner();
+    renderCurrentView();
+    showToast('Google Drive Verbindung getrennt');
+  });
+
+  modalSheet.querySelector('#driveBackupForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const patch = readFormPatch();
+    if (!patch) return;
+    const submitBtn = modalSheet.querySelector('#driveSaveAndTestBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = '⏳ Verbinde & exportiere…';
+    saveDriveBackupConfig(patch);
+    ui.driveBannerDismissed = false;
+    try {
+      const res = await runDriveExportNow({ interactive: true, silent: false });
+      if (res) {
+        closeModal();
+        renderCurrentView();
+      } else {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '☁️ Verbinden, speichern & jetzt testen';
+      }
+    } catch {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '☁️ Verbinden, speichern & jetzt testen';
+    }
+  });
+}
+
 // ---------- Main Render Loop ----------
 function renderCurrentView() {
   renderTopbar();
   if (!state.user) return;
+  renderDriveDueBanner();
   if (ui.tab === 'overview') renderOverview();
   else if (ui.tab === 'stats') renderStats();
   else if (ui.tab === 'trips') renderTrips();
@@ -2376,6 +2775,7 @@ subscribe(() => {
       return;
     }
     renderCurrentView();
+    scheduleAutoDriveCheck();
   } else {
     appShell.classList.add('hidden');
     authScreen.classList.remove('hidden');

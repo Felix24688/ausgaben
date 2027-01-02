@@ -1,5 +1,5 @@
 // WOrLdBEReiser Ausgaben Service Worker – App-Shell Offline Caching
-const CACHE_NAME = 'wb-ausgaben-v14';
+const CACHE_NAME = 'wb-ausgaben-v15';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -12,6 +12,7 @@ const APP_SHELL = [
   '/js/utils.js',
   '/js/fx.js',
   '/js/csv.js',
+  '/js/gdrive-export.js',
   '/js/charts.js',
   '/js/pdf.js',
   '/assets/favicon.svg',
@@ -41,6 +42,7 @@ self.addEventListener('fetch', (event) => {
   // API-, Auth- und Firestore-Aufrufe nicht aus dem SW-Cache bedienen
   if (
     url.hostname.includes('googleapis.com') ||
+    url.hostname.includes('accounts.google.com') ||
     url.hostname.includes('firebaseio.com') ||
     url.hostname.includes('firebaseapp.com') ||
     url.hostname.includes('frankfurter.app') ||

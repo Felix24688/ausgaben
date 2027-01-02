@@ -6,6 +6,10 @@ import {
   GoogleAuthProvider,
   signInWithPopup,
   signInWithRedirect,
+  reauthenticateWithPopup,
+  reauthenticateWithRedirect,
+  linkWithPopup,
+  linkWithRedirect,
   getRedirectResult,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
@@ -38,6 +42,13 @@ import { FIREBASE_CONFIG } from './firebase-config.js';
 import { DEFAULT_CATEGORIES, DEFAULT_PAYMENT_METHODS } from './constants.js';
 import { computeRecurringDates, daysBetweenInclusive, generateId, generateInviteCode, getDateRangeList, todayISO } from './utils.js';
 import { getExchangeRateToEur } from './fx.js';
+import {
+  DRIVE_SCOPE,
+  clearDriveSessionToken,
+  isDriveBackupEnabled,
+  setPendingDriveRedirectAction,
+  storeDriveSessionToken
+} from './gdrive-export.js';
 
 const LAST_SYNC_KEY = 'wb_ausgaben_last_sync_v1';
 const PREFS_KEY = 'wb_ausgaben_prefs_v1';
@@ -415,8 +426,27 @@ export async function manualSync({ silent = false } = {}) {
 }
 
 // ---------- Auth ----------
+function captureGoogleDriveTokenFromResult(result) {
+  if (!result) return null;
+  const cred = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = cred?.accessToken || '';
+  if (!accessToken) return null;
+  const expireSec = Number(result?._tokenResponse?.oauthExpireIn || 3500);
+  const email = result?.user?.email || auth.currentUser?.email || '';
+  storeDriveSessionToken(accessToken, email, expireSec);
+  return { accessToken, email };
+}
+
 export function initAuth() {
-  getRedirectResult(auth).catch(() => {});
+  getRedirectResult(auth)
+    .then((res) => {
+      if (res) {
+        captureGoogleDriveTokenFromResult(res);
+        emit();
+      }
+    })
+    .catch(() => {});
+
   onAuthStateChanged(auth, async (user) => {
     state.authReady = true;
     state.user = user;
@@ -445,15 +475,68 @@ export function initAuth() {
 
 export async function loginWithGoogle() {
   const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
+  const params = { prompt: 'select_account' };
+  if (isDriveBackupEnabled()) {
+    provider.addScope(DRIVE_SCOPE);
+    params.include_granted_scopes = 'true';
+  }
+  provider.setCustomParameters(params);
   try {
-    await signInWithPopup(auth, provider);
+    const res = await signInWithPopup(auth, provider);
+    if (isDriveBackupEnabled()) {
+      captureGoogleDriveTokenFromResult(res);
+    }
   } catch (err) {
     if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/cancelled-popup-request') {
       await signInWithRedirect(auth, provider);
     } else {
       throw err;
     }
+  }
+}
+
+export async function authorizeGoogleDrive({ pendingAction = 'export', forceConsent = false } = {}) {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Bitte zuerst anmelden.');
+
+  const provider = new GoogleAuthProvider();
+  provider.addScope(DRIVE_SCOPE);
+  const customParams = { include_granted_scopes: 'true' };
+  if (forceConsent) customParams.prompt = 'consent';
+  if (user.email) customParams.login_hint = user.email;
+  provider.setCustomParameters(customParams);
+
+  const hasGoogleProvider = (user.providerData || []).some(p => p.providerId === 'google.com');
+
+  try {
+    const result = hasGoogleProvider
+      ? await reauthenticateWithPopup(user, provider)
+      : await linkWithPopup(user, provider);
+    const tokenInfo = captureGoogleDriveTokenFromResult(result);
+    if (!tokenInfo?.accessToken) {
+      throw new Error('Kein Google-Drive-Zugriffstoken erhalten. Bitte erneut versuchen.');
+    }
+    return tokenInfo;
+  } catch (err) {
+    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/cancelled-popup-request') {
+      setPendingDriveRedirectAction(pendingAction);
+      if (hasGoogleProvider) {
+        await reauthenticateWithRedirect(user, provider);
+      } else {
+        await linkWithRedirect(user, provider);
+      }
+      return { redirecting: true };
+    }
+    if (err?.code === 'auth/popup-closed-by-user') {
+      throw new Error('Google-Anmeldung wurde abgebrochen.');
+    }
+    if (err?.code === 'auth/user-mismatch') {
+      throw new Error(`Bitte wähle dein angemeldetes Google-Konto (${user.email || 'aktuelles Konto'}) aus.`);
+    }
+    if (err?.code === 'auth/credential-already-in-use') {
+      throw new Error('Dieses Google-Konto wird bereits separat genutzt. Melde dich am besten direkt mit Google an, um Google Drive zu verbinden.');
+    }
+    throw err;
   }
 }
 
@@ -469,6 +552,7 @@ export async function registerWithEmail(name, email, password) {
 }
 
 export async function logout() {
+  clearDriveSessionToken();
   cleanupListeners();
   await signOut(auth);
 }
